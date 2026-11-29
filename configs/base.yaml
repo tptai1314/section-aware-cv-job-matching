@@ -6,8 +6,8 @@ data:
   processed_dir: data/processed
 
 embedding:
-  model_name: BAAI/bge-m3   # dense 1024-dim, multilingual (plan.cv.md §10)
-  dim: 1024
+  model_name: sentence-transformers/all-MiniLM-L6-v2   # lightweight 384-dim CPU model
+  dim: 384
   device: cpu
   frozen: true
 

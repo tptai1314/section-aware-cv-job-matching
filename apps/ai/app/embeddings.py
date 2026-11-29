@@ -34,7 +34,7 @@ def get_embedder(model_id: str | None = None, device: str = "cpu") -> Embedder:
     global _embedder
     with _lock:
         if _embedder is None or (model_id and _embedder.model_id != model_id):
-            _embedder = Embedder(model_id or "BAAI/bge-m3", device)
+            _embedder = Embedder(model_id or "sentence-transformers/all-MiniLM-L6-v2", device)
         return _embedder
 
 
