@@ -1,24 +1,24 @@
-"""Internal hybrid ranking + indexing endpoints (plan §7, §10.2).
+"""Internal hybrid ranking + pgvector indexing module (2-Stage Retrieval + Hybrid Reranking).
 
-Hai chế độ cho `/internal/recommend`:
-  - **stateless**: `candidates` được gửi kèm -> chỉ chấm công thức §7.
-  - **retrieval**: bỏ trống `candidates` -> truy vấn Chroma (section-aware) rồi
-    chấm §7 trên payload đã index qua `/internal/index`.
-
-Chroma + payload store được cache theo `settings.chroma_path`; embedder dùng
-BGE-M3 của AI service. Không truy cập DB/quyền ownership — phần đó do NestJS lo.
+Modes for `/internal/recommend`:
+  - **pgvector retrieval** (default when `DATABASE_URL` is configured and `candidates` is empty):
+      Stage 1: SQL hard filters + pgvector HNSW Top-K (in `ai.document_embeddings`).
+      Stage 2: Python Hybrid Reranking (`cvjd.service.MatchingService.rank_structured`)
+               + section-level cosine breakdown + Cold Start / Newcomer Boost.
+  - **stateless**: `candidates` provided in payload -> Stage 2 Hybrid Reranking directly.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-# Cho phép import cvjd khi chạy ngoài PYTHONPATH hoặc trong Docker container
+# Allow importing `cvjd` outside PYTHONPATH or inside Docker container
 _CURR = Path(__file__).resolve()
 _SRC = None
 for _p in _CURR.parents:
@@ -32,23 +32,25 @@ if _SRC and str(_SRC) not in sys.path:
 
 from cvjd.data import document_from_payload
 from cvjd.service import MatchingService
-from cvjd.storage import chroma as chroma_mod
 from cvjd.utils.config import load_config
 
 from . import explain as explain_mod
+from .db import canonical_hash
 from .index_store import DocumentStore
+from .pg_vector_store import PgVectorStore
 
 _lock = threading.Lock()
-_services: dict[str, MatchingService] = {}
-_stores: dict[str, DocumentStore] = {}
-_clients: dict[str, Any] = {}
+_pg_stores: dict[str, PgVectorStore] = {}
+_mem_stores: dict[str, DocumentStore] = {}
 _stateless: MatchingService | None = None
 
 logger = logging.getLogger("app.recommend")
 
+NEWCOMER_BOOST = 0.03
+
 
 def get_stateless_service() -> MatchingService:
-    """MatchingService thuần công thức (không embedder/Chroma) cho chế độ stateless."""
+    """Pure formula MatchingService (no embedder/DB) for Stage 2 hybrid scoring."""
     global _stateless
     with _lock:
         if _stateless is None:
@@ -56,99 +58,90 @@ def get_stateless_service() -> MatchingService:
         return _stateless
 
 
-def _key(settings) -> str:
-    return settings.chroma_path or "__memory__"
-
-
-def get_client(settings):
-    """Chroma client dùng chung cho mỗi `chroma_path` (tạo collection nếu thiếu).
-
-    Tách khỏi `get_service` để kiểm tra index cũ (OQ6) không phải nạp embedder
-    BGE-M3 — nhờ vậy đường "bỏ qua nhúng lại" thật sự rẻ.
-    """
-    key = _key(settings)
+def get_pg_store(settings) -> PgVectorStore | None:
+    db_url = getattr(settings, "database_url", None)
+    if not db_url:
+        return None
     with _lock:
-        client = _clients.get(key)
-        if client is None:
-            client = chroma_mod.build_client(settings.chroma_path)
-            chroma_mod.ensure_collections(client)
-            _clients[key] = client
-        return client
-
-
-def build_service(settings) -> MatchingService:
-    """Dựng MatchingService thật: Chroma (persistent/ephemeral) + embedder BGE-M3."""
-    from .embeddings import get_embedder
-
-    embedder = get_embedder(settings.embed_model, settings.embed_device)
-    return MatchingService(
-        get_client(settings),
-        embedder,
-        embed_model=settings.embed_model,
-        config=load_config(),
-    )
-
-
-def get_service(settings) -> MatchingService:
-    with _lock:
-        service = _services.get(_key(settings))
-        if service is None:
-            service = build_service(settings)
-            _services[_key(settings)] = service
-        return service
+        store = _pg_stores.get(db_url)
+        if store is None:
+            store = PgVectorStore(db_url, embed_dim=getattr(settings, "embed_dim", 1024))
+            _pg_stores[db_url] = store
+        return store
 
 
 def get_store(settings) -> DocumentStore:
+    """In-memory / file fallback store used only when DATABASE_URL is unset."""
+    key = getattr(settings, "chroma_path", None) or "__memory__"
     with _lock:
-        store = _stores.get(_key(settings))
+        store = _mem_stores.get(key)
         if store is None:
-            path = f"{settings.chroma_path}.documents.jsonl" if settings.chroma_path else None
+            path = f"{settings.chroma_path}.documents.jsonl" if getattr(settings, "chroma_path", None) else None
             store = DocumentStore(path)
-            _stores[_key(settings)] = store
+            _mem_stores[key] = store
         return store
 
 
 def reset_cache() -> None:
     global _stateless
     with _lock:
-        _services.clear()
-        _stores.clear()
-        _clients.clear()
+        _pg_stores.clear()
+        _mem_stores.clear()
         _stateless = None
 
 
+def _compose_document_sections(doc_id: str, doc_type: str, payload: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
+    """Build combined document text and per-section text for BGE-M3 embedding."""
+    doc = document_from_payload(doc_id, doc_type, payload)
+    sections: dict[str, str] = {}
+    for name, value in (getattr(doc, "sections", None) or {}).items():
+        text = str(value or "").strip()
+        if text:
+            sections[str(name)] = text
+    combined = "\n".join(f"{k}: {v}" for k, v in sections.items()).strip()
+    if not combined:
+        combined = " ".join(
+            str(payload.get(k) or "").strip()
+            for k in ("title", "summary", "description")
+            if payload.get(k)
+        ).strip()
+    if not combined:
+        skills = payload.get("skills") or payload.get("required_skills") or []
+        if isinstance(skills, list):
+            names = [
+                (s.get("name") if isinstance(s, Mapping) else str(s))
+                for s in skills
+            ]
+            combined = ", ".join(n for n in names if n)
+    return combined or doc_id, sections
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(float(x) * float(y) for x, y in zip(a, b))
+    na = math.sqrt(sum(float(x) * float(x) for x in a))
+    nb = math.sqrt(sum(float(y) * float(y) for y in b))
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (na * nb)))
+
+
 def existing_ready_document(
-    settings, doc_type: str, doc_id: str, version: int
+    settings, doc_type: str, doc_id: str, version: int, content_hash: str | None = None
 ) -> bool:
-    """`(doc_type, doc_id, version)` đã được index ĐẦY ĐỦ ở lần chạy trước? (OQ6)
-
-    Dùng cho pipeline: nếu bản ghi đã có vector `READY` trong Chroma **và** payload
-    trong `DocumentStore` thì bỏ qua gọi lại LLM + nhúng lại.
-
-    Thứ tự ghi trong `index()` là Chroma TRƯỚC rồi payload SAU ⇒ payload có mặt
-    nghĩa là lần upsert Chroma trước đó đã chạy xong (không phải trạng thái dở
-    dang vài section). Mọi lỗi khi kiểm tra (Chroma lock, thiếu collection...)
-    đều trả False để index lại — an toàn hơn là bỏ qua nhầm.
-    """
-    try:
-        client = get_client(settings)
-        records = chroma_mod.get_document(client, doc_type, doc_id, version=version)
-    except Exception as exc:  # noqa: BLE001 — loi doc Chroma -> coi nhu chua index
-        logger.warning(
-            "không kiểm tra được index cũ %s:%s v%d (%s: %s) — sẽ index lại",
-            doc_type, doc_id, version, type(exc).__name__, exc,
-        )
-        return False
-    if not records:
-        return False
-    if any((rec.get("metadata") or {}).get("status") != "READY" for rec in records):
-        return False  # chỉ vector READY mới dùng được cho truy hồi (design §3.4)
-    try:
-        return get_store(settings).get(doc_id) is not None
-    except Exception as exc:  # noqa: BLE001 — loi doc payload store -> index lai
-        logger.warning("không đọc được payload store cho %s (%s) — sẽ index lại",
-                       doc_id, type(exc).__name__)
-        return False
+    """Check whether `(doc_type, doc_id, version)` is already READY in pgvector."""
+    pg_store = get_pg_store(settings)
+    if pg_store is not None:
+        try:
+            return pg_store.has_ready_document(doc_type, doc_id, version, content_hash=content_hash)
+        except Exception as exc:
+            logger.warning(
+                "failed to check existing pgvector doc %s:%s v%d (%s: %s)",
+                doc_type, doc_id, version, type(exc).__name__, exc,
+            )
+            return False
+    return get_store(settings).get(doc_id) is not None
 
 
 def _record(document: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -157,53 +150,102 @@ def _record(document: Mapping[str, Any]) -> dict[str, Any] | None:
     if not doc_id:
         return None
     doc_type = str(data.pop("type", None) or data.pop("doc_type", None) or "cv")
-    record = {"id": doc_id, "type": doc_type if doc_type in ("cv", "jd") else "cv", "payload": data}
+    record: dict[str, Any] = {
+        "id": doc_id,
+        "type": doc_type if doc_type in ("cv", "jd") else "cv",
+        "payload": data,
+    }
     owner_id = data.pop("owner_id", None)
     visibility = data.pop("visibility", None)
-    if owner_id:
+    version = data.pop("version", None)
+    if owner_id is not None:
         record["owner_id"] = str(owner_id)
-    if visibility:
+    if visibility is not None:
         record["visibility"] = str(visibility)
+    if version is not None:
+        record["version"] = int(version)
     return record
 
 
 def index(documents: Sequence[Mapping[str, Any]], settings, version: int = 1) -> dict[str, Any]:
-    """Index payload đã trích xuất: upsert vector (Chroma) + lưu payload.
+    """Embed documents with BGE-M3 and upsert into PostgreSQL `ai.document_embeddings`."""
+    from .embeddings import embed_texts
 
-    `version` là document_version của job (vector id `cv:123:v{n}:skills` — upsert
-    version mới tự xoá version cũ trong `upsert_document`).
-    """
     records = [record for record in (_record(d) for d in documents) if record]
     if not records:
-        return {"indexed": 0, "stats": {}}
-    docs = [
-        document_from_payload(record["id"], record["type"], record["payload"])
-        for record in records
-    ]
-    meta = {
-        record["id"]: {
-            "owner_id": record.get("owner_id"),
-            "visibility": record.get("visibility"),
-        }
-        for record in records
-        if record.get("owner_id") or record.get("visibility")
+        return {"indexed": 0, "skipped": 0, "stats": {}}
+
+    pg_store = get_pg_store(settings)
+    if pg_store is None:
+        stored = get_store(settings).upsert(records)
+        return {"indexed": stored, "skipped": 0, "stats": {"backend": "memory"}}
+
+    # Batch embed all combined document texts + section texts
+    texts_to_embed: list[str] = []
+    doc_spans: list[tuple[dict[str, Any], str, int, list[tuple[str, int]]]] = []
+    skipped = 0
+
+    for rec in records:
+        rec_version = int(rec.get("version") or version)
+        digest = canonical_hash(rec["payload"])
+        if getattr(settings, "skip_reembed", True) and pg_store.has_ready_document(
+            rec["type"], rec["id"], rec_version, content_hash=digest
+        ):
+            skipped += 1
+            continue
+        combined, sections = _compose_document_sections(rec["id"], rec["type"], rec["payload"])
+        main_idx = len(texts_to_embed)
+        texts_to_embed.append(combined)
+        sec_indices: list[tuple[str, int]] = []
+        for sec_name, sec_text in sections.items():
+            sec_indices.append((sec_name, len(texts_to_embed)))
+            texts_to_embed.append(sec_text)
+        doc_spans.append((rec, digest, main_idx, sec_indices))
+
+    if not doc_spans:
+        return {"indexed": 0, "skipped": skipped, "stats": {"backend": "pgvector"}}
+
+    vectors = embed_texts(texts_to_embed, settings)
+    indexed = 0
+    for rec, digest, main_idx, sec_indices in doc_spans:
+        rec_version = int(rec.get("version") or version)
+        section_vecs = {name: vectors[idx] for name, idx in sec_indices}
+        updated = pg_store.upsert_document(
+            doc_type=rec["type"],
+            doc_id=rec["id"],
+            embedding=vectors[main_idx],
+            payload=rec["payload"],
+            version=rec_version,
+            embed_model=settings.embed_model,
+            content_hash=digest,
+            owner_id=rec.get("owner_id"),
+            visibility=rec.get("visibility", "public"),
+            title=rec["payload"].get("title"),
+            section_embeddings=section_vecs,
+        )
+        if updated:
+            indexed += 1
+
+    return {
+        "indexed": indexed,
+        "skipped": skipped,
+        "stats": {"backend": "pgvector", "model": settings.embed_model},
     }
-    stats = get_service(settings).index(docs, version=version, meta=meta)
-    stored = get_store(settings).upsert(records)
-    return {"indexed": stored, "stats": stats}
 
 
 def delete(documents: Sequence[Mapping[str, Any]], settings) -> dict[str, Any]:
-    """Xoá vector (Chroma) + payload cho từng tài liệu (privacy/H26)."""
+    """Delete embeddings from PostgreSQL `ai.document_embeddings`."""
     records = [record for record in (_record(d) for d in documents) if record]
     if not records:
         return {"deleted": 0, "stats": {}}
-    service = get_service(settings)
-    vectors = 0
-    for record in records:
-        vectors += service.delete(record["id"], record["type"])
-    stored = get_store(settings).delete(record["id"] for record in records)
-    return {"deleted": stored, "stats": {"vectors": vectors}}
+
+    pg_store = get_pg_store(settings)
+    if pg_store is not None:
+        deleted = pg_store.delete_documents((r["type"], r["id"]) for r in records)
+        return {"deleted": deleted, "stats": {"backend": "pgvector"}}
+
+    stored = get_store(settings).delete(r["id"] for r in records)
+    return {"deleted": stored, "stats": {"backend": "memory"}}
 
 
 def recommend(
@@ -217,6 +259,12 @@ def recommend(
     pool_size: int | None = None,
     owner_id: str | None = None,
     visibilities: Sequence[str] | None = None,
+    requester_user_id: int | None = None,
+    exclude_entity_ids: Sequence[int] | None = None,
+    job_id_for_proposal_filter: int | None = None,
+    require_kyc: bool = True,
+    exclude_busy_freelancers: bool = True,
+    apply_cold_start_boost: bool = True,
     llm_client=None,
     explain: bool = False,
     explain_top_n: int = 3,
@@ -230,9 +278,21 @@ def recommend(
             str(c["id"]): dict(c) for c in candidates if c.get("id") is not None
         }
     else:
-        where = chroma_mod.access_where(owner_id, visibilities or ("public",))
-        items, payload_by_id = _retrieve_and_rank(
-            query, target_type, top_k, keyword_scores, keyword_alpha, settings, pool_size, where
+        items, payload_by_id = _retrieve_and_rank_pg(
+            query=query,
+            target_type=target_type,
+            top_k=top_k,
+            keyword_scores=keyword_scores,
+            keyword_alpha=keyword_alpha,
+            settings=settings,
+            pool_size=pool_size,
+            requester_user_id=requester_user_id,
+            exclude_owner_id=owner_id,
+            exclude_entity_ids=exclude_entity_ids,
+            job_id_for_proposal_filter=job_id_for_proposal_filter,
+            require_kyc=require_kyc,
+            exclude_busy_freelancers=exclude_busy_freelancers,
+            apply_cold_start_boost=apply_cold_start_boost,
         )
     if explain and llm_client is not None and explain_top_n > 0:
         _attach_explanations(
@@ -267,7 +327,8 @@ def _rank_payloads(
     return _to_items(recommendations)
 
 
-def _retrieve_and_rank(
+def _retrieve_and_rank_pg(
+    *,
     query: Mapping[str, Any],
     target_type: str,
     top_k: int,
@@ -275,41 +336,82 @@ def _retrieve_and_rank(
     keyword_alpha: float | None,
     settings,
     pool_size: int | None,
-    where: Mapping[str, Any] | None = None,
+    requester_user_id: int | None,
+    exclude_owner_id: str | None,
+    exclude_entity_ids: Sequence[int] | None,
+    job_id_for_proposal_filter: int | None,
+    require_kyc: bool,
+    exclude_busy_freelancers: bool,
+    apply_cold_start_boost: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    service = get_service(settings)
-    store = get_store(settings)
-    query_type = "jd" if target_type == "cv" else "cv"
-    query_doc = document_from_payload(
-        str(query.get("id") or query.get("doc_id") or "query"), query_type, query
-    )
-    results = service.retriever.retrieve(
-        query_doc,
-        target_type,
-        pool_size=pool_size or settings.recommend_pool_size,
-        top_k=0,
-        where=None if where is None else dict(where),
-    )
-    semantic_scores = {result.doc_id: result.semantic for result in results}
-    section_components = {result.doc_id: result.components for result in results}
+    from .embeddings import embed_texts
 
-    payloads = []
-    for result in results:
-        record = store.get(result.doc_id)
-        if record is not None:
-            payloads.append({"id": result.doc_id, **record["payload"]})
+    pg_store = get_pg_store(settings)
+    if pg_store is None:
+        return [], {}
+
+    query_type = "jd" if target_type == "cv" else "cv"
+    query_id = str(query.get("id") or query.get("doc_id") or "query")
+    combined, query_sections = _compose_document_sections(query_id, query_type, query)
+
+    texts = [combined] + list(query_sections.values())
+    vecs = embed_texts(texts, settings)
+    query_vec = vecs[0]
+    query_sec_vecs = dict(zip(query_sections.keys(), vecs[1:]))
+
+    hits = pg_store.search_candidates(
+        target_type=target_type,
+        query_embedding=query_vec,
+        pool_size=pool_size or settings.recommend_pool_size,
+        requester_user_id=requester_user_id,
+        exclude_owner_id=exclude_owner_id,
+        exclude_entity_ids=exclude_entity_ids,
+        job_id_for_proposal_filter=job_id_for_proposal_filter,
+        require_kyc=require_kyc,
+        exclude_busy_freelancers=exclude_busy_freelancers,
+    )
+    if not hits:
+        return [], {}
+
+    semantic_scores: dict[str, float] = {}
+    section_components: dict[str, dict[str, float]] = {}
+    payloads: list[dict[str, Any]] = []
+    newcomer_ids: set[str] = set()
+
+    for hit in hits:
+        semantic_scores[hit.doc_id] = hit.semantic
+        sec_scores: dict[str, float] = {}
+        for sec_name, q_vec in query_sec_vecs.items():
+            c_vec = hit.section_embeddings.get(sec_name)
+            if c_vec:
+                sec_scores[sec_name] = round(_cosine(q_vec, c_vec), 4)
+        section_components[hit.doc_id] = sec_scores
+        payloads.append({"id": hit.doc_id, **hit.payload})
+        if hit.is_newcomer:
+            newcomer_ids.add(hit.doc_id)
+
     payload_by_id = {str(p["id"]): p for p in payloads}
-    recommendations = service.rank_structured(
+    recommendations = get_stateless_service().rank_structured(
         query,
         target_type,
         payloads,
         semantic_scores=semantic_scores,
         section_components=section_components,
-        top_k=top_k,
+        top_k=max(top_k, len(payloads)),
         keyword_scores=keyword_scores,
         keyword_alpha=keyword_alpha,
     )
-    return _to_items(recommendations), payload_by_id
+    items = _to_items(recommendations)
+
+    # Cold Start / Newcomer Boost (UC-44.01 / UC-44.03)
+    if apply_cold_start_boost and newcomer_ids:
+        for item in items:
+            if item["id"] in newcomer_ids:
+                item["score"] = round(min(1.0, float(item["score"]) + NEWCOMER_BOOST), 4)
+                item["newcomer_boost"] = True
+        items.sort(key=lambda x: x["score"], reverse=True)
+
+    return items[:top_k], payload_by_id
 
 
 def _attach_explanations(
@@ -321,11 +423,6 @@ def _attach_explanations(
     settings,
     top_n: int,
 ) -> None:
-    """Gắn giải thích LLM (evidence-grounded) cho top-N candidate, tại chỗ.
-
-    JD luôn đóng vai `job`, CV đóng vai `cv` bất kể chiều (jd2cv/cv2jd).
-    LLM lỗi -> explanation với ready=false, không làm hỏng kết quả xếp hạng.
-    """
     for item in items[:top_n]:
         candidate = payload_by_id.get(str(item["id"]))
         if candidate is None:
@@ -359,5 +456,13 @@ def _to_items(recommendations) -> list[dict[str, Any]]:
     ]
 
 
-__all__ = ["delete", "existing_ready_document", "get_client", "get_service", "get_store",
-           "index", "recommend", "reset_cache"]
+__all__ = [
+    "delete",
+    "existing_ready_document",
+    "get_pg_store",
+    "get_stateless_service",
+    "get_store",
+    "index",
+    "recommend",
+    "reset_cache",
+]
