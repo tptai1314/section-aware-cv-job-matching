@@ -8,11 +8,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from . import db as db_mod
 from . import errors, routes
 from . import llm as llm_mod
 from .config import Settings, load_settings
+from .feature_flags import FeatureFlagManager
 from .processing.store import make_store
 from .processing.worker import ProcessingWorker
+from .usage_logger import UsageLogger
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -22,6 +25,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     llm_client = llm_mod.OllamaClient(settings)
     processing_store = make_store(settings)
     processing_worker = ProcessingWorker(processing_store, settings, llm_client)
+    feature_flags = FeatureFlagManager(
+        settings.database_url, ttl_s=settings.feature_flag_cache_ttl_s
+    )
+    usage_logger = UsageLogger(settings.database_url)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -32,12 +39,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             processing_worker.stop()
             llm_client.close()
+            db_mod.close_pools()
 
-    app = FastAPI(title="frevia-ai", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="frevia-ai", version="2.0.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.llm = llm_client
     app.state.processing_store = processing_store
     app.state.processing_worker = processing_worker
+    app.state.feature_flags = feature_flags
+    app.state.usage_logger = usage_logger
 
     app.include_router(routes.router)
 

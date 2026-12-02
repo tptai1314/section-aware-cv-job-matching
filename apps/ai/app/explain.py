@@ -14,6 +14,8 @@ import json
 from . import errors
 from . import llm as llm_mod
 from .config import Settings
+from .db import canonical_hash, connect
+from .usage_logger import mask_pii_in_obj
 
 JSON_ONLY_NOTE = "Trả về DUY NHẤT JSON, không kèm giải thích."
 
@@ -265,21 +267,30 @@ def rerank_with_llm(client: llm_mod.OllamaClient, settings: Settings,
 
 def explain_with_llm(client: llm_mod.OllamaClient, settings: Settings,
                      job: dict, cv: dict, match: dict | None) -> dict:
-    """Tạo explanation. LLM lỗi -> ready=false (fallback §8.5), không raise."""
+    """Tạo explanation (có PII masking). LLM lỗi -> ready=false (fallback §8.5), không raise."""
+    safe_job = mask_pii_in_obj(job)
+    safe_cv = mask_pii_in_obj(cv)
     base = {
         "ready": False,
         "summary": None,
         "claims": [],
         "fallback_reason": None,
         "model": settings.ollama_model,
+        "cache_hit": False,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
     }
     try:
-        prompt = explain_prompt(settings, job, cv, match)
+        prompt = explain_prompt(settings, safe_job, safe_cv, match)
         raw = client.chat(llm_mod.SYSTEM_PROMPT, prompt)
     except errors.ApiError as exc:
         base["fallback_reason"] = exc.detail
         return base
-    claims, summary, err = parse_explain(raw, job, cv)
+    usage = getattr(client, "last_usage", None) or {}
+    base["prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+    base["completion_tokens"] = int(usage.get("completion_tokens") or 0)
+
+    claims, summary, err = parse_explain(raw, safe_job, safe_cv)
     if not claims:
         base["fallback_reason"] = err or "NO_CLAIMS"
         return base
@@ -289,6 +300,170 @@ def explain_with_llm(client: llm_mod.OllamaClient, settings: Settings,
         "claims": claims[:12],
     })
     return base
+
+
+def _resolve_version(explicit: str | None, payload: dict) -> str:
+    if explicit:
+        return str(explicit)[:64]
+    return canonical_hash(payload)[:16]
+
+
+def get_cached_explanation(
+    database_url: str | None,
+    *,
+    source_type: str,
+    source_id: str,
+    source_version: str,
+    target_type: str,
+    target_id: str,
+    target_version: str,
+) -> dict | None:
+    if not database_url:
+        return None
+    try:
+        with connect(database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT ready, summary, claims, fallback_reason, model_name,
+                           prompt_tokens, completion_tokens, duration_ms
+                    FROM ai.match_explanations
+                    WHERE source_type = %s AND source_id = %s AND source_version = %s
+                      AND target_type = %s AND target_id = %s AND target_version = %s
+                    """,
+                    (source_type, source_id, source_version, target_type, target_id, target_version),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        claims = row.get("claims") or []
+        if isinstance(claims, str):
+            claims = json.loads(claims)
+        return {
+            "ready": bool(row["ready"]),
+            "summary": row.get("summary"),
+            "claims": claims,
+            "fallback_reason": row.get("fallback_reason"),
+            "model": str(row.get("model_name") or ""),
+            "duration_ms": int(row.get("duration_ms") or 0),
+            "cache_hit": True,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
+    except Exception:
+        return None
+
+
+def save_cached_explanation(
+    database_url: str | None,
+    *,
+    source_type: str,
+    source_id: str,
+    source_version: str,
+    target_type: str,
+    target_id: str,
+    target_version: str,
+    result: dict,
+    duration_ms: int,
+) -> None:
+    if not database_url or not result.get("ready"):
+        return
+    try:
+        with connect(database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO ai.match_explanations (
+                        source_type, source_id, source_version,
+                        target_type, target_id, target_version,
+                        ready, summary, claims, fallback_reason,
+                        model_name, prompt_tokens, completion_tokens, duration_ms
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
+                    ON CONFLICT (source_type, source_id, source_version, target_type, target_id, target_version)
+                    DO UPDATE SET
+                        ready = EXCLUDED.ready,
+                        summary = EXCLUDED.summary,
+                        claims = EXCLUDED.claims,
+                        fallback_reason = EXCLUDED.fallback_reason,
+                        model_name = EXCLUDED.model_name,
+                        prompt_tokens = EXCLUDED.prompt_tokens,
+                        completion_tokens = EXCLUDED.completion_tokens,
+                        duration_ms = EXCLUDED.duration_ms,
+                        created_at = NOW()
+                    """,
+                    (
+                        source_type,
+                        source_id,
+                        source_version,
+                        target_type,
+                        target_id,
+                        target_version,
+                        bool(result.get("ready")),
+                        result.get("summary"),
+                        json.dumps(result.get("claims") or [], ensure_ascii=False),
+                        result.get("fallback_reason"),
+                        str(result.get("model") or ""),
+                        int(result.get("prompt_tokens") or 0),
+                        int(result.get("completion_tokens") or 0),
+                        int(duration_ms),
+                    ),
+                )
+            conn.commit()
+    except Exception:
+        return
+
+
+def explain_with_cache(
+    client: llm_mod.OllamaClient,
+    settings: Settings,
+    job: dict,
+    cv: dict,
+    match: dict | None,
+    *,
+    source_type: str = "jd",
+    source_id: str | None = None,
+    source_version: str | None = None,
+    target_type: str = "cv",
+    target_id: str | None = None,
+    target_version: str | None = None,
+) -> dict:
+    """Versioned-cache wrapper for UC-44.05 explanation."""
+    s_id = str(source_id or job.get("id") or "job")
+    t_id = str(target_id or cv.get("id") or "cv")
+    s_ver = _resolve_version(source_version, job if source_type == "jd" else cv)
+    t_ver = _resolve_version(target_version, cv if target_type == "cv" else job)
+
+    cached = get_cached_explanation(
+        settings.database_url,
+        source_type=source_type,
+        source_id=s_id,
+        source_version=s_ver,
+        target_type=target_type,
+        target_id=t_id,
+        target_version=t_ver,
+    )
+    if cached is not None:
+        return cached
+
+    import time as _time
+
+    started = _time.monotonic()
+    result = explain_with_llm(client, settings, job, cv, match)
+    elapsed_ms = int((_time.monotonic() - started) * 1000)
+    result["duration_ms"] = elapsed_ms
+    save_cached_explanation(
+        settings.database_url,
+        source_type=source_type,
+        source_id=s_id,
+        source_version=s_ver,
+        target_type=target_type,
+        target_id=t_id,
+        target_version=t_ver,
+        result=result,
+        duration_ms=elapsed_ms,
+    )
+    return result
 
 
 __all__ = [

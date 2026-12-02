@@ -36,6 +36,7 @@ RETRY_NOTE = (
 class OllamaClient:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         self._client = httpx.Client(
             base_url=settings.ollama_url,
             timeout=settings.ollama_timeout_s,
@@ -93,7 +94,12 @@ class OllamaClient:
         if r.status_code != 200:
             raise errors.llm_unavailable()
         try:
-            return r.json()["message"]["content"]
+            body = r.json()
+            self.last_usage = {
+                "prompt_tokens": int(body.get("prompt_eval_count") or 0),
+                "completion_tokens": int(body.get("eval_count") or 0),
+            }
+            return body["message"]["content"]
         except (KeyError, ValueError):
             return None
 

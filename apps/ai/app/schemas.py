@@ -132,6 +132,13 @@ class ExplainRequest(BaseModel):
     job: dict
     cv: dict
     match: dict | None = None
+    source_type: Literal["cv", "jd"] = "jd"
+    source_id: str | None = None
+    source_version: str | None = None
+    target_type: Literal["cv", "jd"] = "cv"
+    target_id: str | None = None
+    target_version: str | None = None
+    user_id: int | None = None
 
 
 class ExplainClaim(BaseModel):
@@ -153,6 +160,7 @@ class ExplainResponse(BaseModel):
     fallback_reason: str | None = Field(default=None, max_length=50)
     model: str
     duration_ms: int = 0
+    cache_hit: bool = False
 
 
 class RerankRequest(BaseModel):
@@ -205,6 +213,12 @@ class RecommendRequest(BaseModel):
     keyword_scores: dict[str, float] | None = None
     owner_id: str | None = Field(default=None, max_length=100)
     visibility: list[Literal["public", "private", "unlisted"]] | None = None
+    requester_user_id: int | None = None
+    exclude_entity_ids: list[int] | None = None
+    job_id: int | None = None
+    require_kyc: bool = True
+    exclude_busy: bool = True
+    apply_cold_start_boost: bool = True
     explain: bool = False
     explain_top_n: int = Field(default=3, ge=0, le=50)
 
@@ -227,6 +241,7 @@ class RecommendItem(BaseModel):
     score: float
     components: RecommendComponents
     section_components: dict[str, float] = Field(default_factory=dict)
+    newcomer_boost: bool = False
     explanation: ExplainResponse | None = None
 
 
@@ -256,6 +271,7 @@ class IndexResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     indexed: int
+    skipped: int = 0
     stats: dict = Field(default_factory=dict)
 
 
@@ -317,6 +333,9 @@ class JobStatsResponse(BaseModel):
     duration_ms: dict[str, float | int | None] = Field(default_factory=dict)
     oldest_pending_age_s: float | None = None
     failed_total: int = 0
+    completion_pct: float | None = None
+    jobs_per_min: float | None = None
+    eta_seconds: int | None = None
 
 
 class JobReconcileResponse(BaseModel):
@@ -329,3 +348,57 @@ class JobReconcileResponse(BaseModel):
     pending: int = 0
     processing: int = 0
     stale_after_s: int
+
+
+# ---- Dismissals, Payload Jobs, Feature Flags & Admin (UC-44.06..44.07, UC-51.01..51.04) ----
+
+
+class DismissRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: int
+    target_type: Literal["cv", "jd"]
+    target_id: int
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class PayloadJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_type: Literal["cv", "jd"]
+    document_id: str = Field(min_length=1, max_length=100)
+    version: int = Field(default=1, ge=1, le=100000)
+    owner_id: str | None = Field(default=None, max_length=100)
+    visibility: Literal["public", "private", "unlisted"] | None = "public"
+    title: str | None = Field(default=None, max_length=150)
+    payload: dict
+    job_type: Literal["index_doc", "refresh_match", "bulk_reindex"] = "index_doc"
+
+
+class FeatureFlagUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_enabled: bool
+    reason: str | None = Field(default=None, max_length=500)
+    updated_by: int | None = None
+
+
+class ClearCacheRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["all", "explanations", "recommendations"] = "all"
+
+
+class BulkReindexRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    documents: list[IndexDocument] = Field(min_length=1, max_length=500)
+    version: int = Field(default=1, ge=1, le=100000)
+
+
+class DebugScoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    direction: Literal["jd2cv", "cv2jd"] = "cv2jd"
+    query: dict
+    candidate: dict

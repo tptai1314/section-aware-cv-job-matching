@@ -34,7 +34,7 @@ def get_embedder(model_id: str | None = None, device: str = "cpu") -> Embedder:
     global _embedder
     with _lock:
         if _embedder is None or (model_id and _embedder.model_id != model_id):
-            _embedder = Embedder(model_id or "sentence-transformers/all-MiniLM-L6-v2", device)
+            _embedder = Embedder(model_id or "BAAI/bge-m3", device)
         return _embedder
 
 
@@ -42,3 +42,8 @@ def embed(texts: list[str], model_id: str | None = None, device: str = "cpu") ->
     if any(not isinstance(t, str) or not t.strip() for t in texts):
         raise errors.cv_file_invalid()
     return get_embedder(model_id, device).encode(texts)
+
+
+def embed_texts(texts: list[str], settings) -> list[list[float]]:
+    cleaned = [str(t or "").strip() or "empty" for t in texts]
+    return embed(cleaned, settings.embed_model, settings.embed_device)

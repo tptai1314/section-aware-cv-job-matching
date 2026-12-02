@@ -75,3 +75,10 @@ def internal_key_not_configured() -> ApiError:
         "INTERNAL_KEY_NOT_CONFIGURED",
         "AI service yêu cầu INTERNAL_API_KEY (INTERNAL_API_KEY_REQUIRED=1) nhưng chưa cấu hình",
     )
+
+
+def ai_feature_disabled(feature_key: str, reason: str | None = None) -> ApiError:
+    msg = f"Tính năng AI '{feature_key}' hiện đang tạm tắt bởi quản trị viên"
+    if reason:
+        msg = f"{msg} ({reason})"
+    return ApiError(503, "AI_FEATURE_DISABLED", msg)

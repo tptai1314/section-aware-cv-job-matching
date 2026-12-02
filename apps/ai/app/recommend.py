@@ -42,6 +42,8 @@ from .pg_vector_store import PgVectorStore
 _lock = threading.Lock()
 _pg_stores: dict[str, PgVectorStore] = {}
 _mem_stores: dict[str, DocumentStore] = {}
+_clients: dict[str, Any] = {}
+_services: dict[str, MatchingService] = {}
 _stateless: MatchingService | None = None
 
 logger = logging.getLogger("app.recommend")
@@ -82,11 +84,46 @@ def get_store(settings) -> DocumentStore:
         return store
 
 
+def get_client(settings):
+    """Legacy ephemeral fallback client used only by offline tests when DATABASE_URL is unset."""
+    from cvjd.storage import chroma as chroma_mod
+
+    key = getattr(settings, "chroma_path", None) or "__memory__"
+    with _lock:
+        client = _clients.get(key)
+        if client is None:
+            client = chroma_mod.build_client(getattr(settings, "chroma_path", None))
+            chroma_mod.ensure_collections(client)
+            _clients[key] = client
+        return client
+
+
+def get_service(settings) -> MatchingService:
+    """Legacy fallback MatchingService used only when DATABASE_URL is unset."""
+    from .embeddings import get_embedder
+
+    key = getattr(settings, "chroma_path", None) or "__memory__"
+    with _lock:
+        service = _services.get(key)
+        if service is None:
+            embedder = get_embedder(settings.embed_model, settings.embed_device)
+            service = MatchingService(
+                get_client(settings),
+                embedder,
+                embed_model=settings.embed_model,
+                config=load_config(),
+            )
+            _services[key] = service
+        return service
+
+
 def reset_cache() -> None:
     global _stateless
     with _lock:
         _pg_stores.clear()
         _mem_stores.clear()
+        _clients.clear()
+        _services.clear()
         _stateless = None
 
 
@@ -130,7 +167,7 @@ def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
 def existing_ready_document(
     settings, doc_type: str, doc_id: str, version: int, content_hash: str | None = None
 ) -> bool:
-    """Check whether `(doc_type, doc_id, version)` is already READY in pgvector."""
+    """Check whether `(doc_type, doc_id, version)` is already READY in pgvector (or legacy fallback)."""
     pg_store = get_pg_store(settings)
     if pg_store is not None:
         try:
@@ -141,7 +178,15 @@ def existing_ready_document(
                 doc_type, doc_id, version, type(exc).__name__, exc,
             )
             return False
-    return get_store(settings).get(doc_id) is not None
+    try:
+        from cvjd.storage import chroma as chroma_mod
+
+        records = chroma_mod.get_document(get_client(settings), doc_type, doc_id, version=version)
+        if not records or any((rec.get("metadata") or {}).get("status") != "READY" for rec in records):
+            return False
+        return get_store(settings).get(doc_id) is not None
+    except Exception:
+        return False
 
 
 def _record(document: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -177,8 +222,21 @@ def index(documents: Sequence[Mapping[str, Any]], settings, version: int = 1) ->
 
     pg_store = get_pg_store(settings)
     if pg_store is None:
+        docs = [
+            document_from_payload(record["id"], record["type"], record["payload"])
+            for record in records
+        ]
+        meta = {
+            record["id"]: {
+                "owner_id": record.get("owner_id"),
+                "visibility": record.get("visibility"),
+            }
+            for record in records
+            if record.get("owner_id") or record.get("visibility")
+        }
+        stats = get_service(settings).index(docs, version=version, meta=meta)
         stored = get_store(settings).upsert(records)
-        return {"indexed": stored, "skipped": 0, "stats": {"backend": "memory"}}
+        return {"indexed": stored, "skipped": 0, "stats": stats}
 
     # Batch embed all combined document texts + section texts
     texts_to_embed: list[str] = []
@@ -244,8 +302,10 @@ def delete(documents: Sequence[Mapping[str, Any]], settings) -> dict[str, Any]:
         deleted = pg_store.delete_documents((r["type"], r["id"]) for r in records)
         return {"deleted": deleted, "stats": {"backend": "pgvector"}}
 
+    service = get_service(settings)
+    vectors = sum(service.delete(r["id"], r["type"]) for r in records)
     stored = get_store(settings).delete(r["id"] for r in records)
-    return {"deleted": stored, "stats": {"backend": "memory"}}
+    return {"deleted": stored, "stats": {"vectors": vectors}}
 
 
 def recommend(
@@ -288,6 +348,7 @@ def recommend(
             pool_size=pool_size,
             requester_user_id=requester_user_id,
             exclude_owner_id=owner_id,
+            visibilities=visibilities,
             exclude_entity_ids=exclude_entity_ids,
             job_id_for_proposal_filter=job_id_for_proposal_filter,
             require_kyc=require_kyc,
@@ -338,6 +399,7 @@ def _retrieve_and_rank_pg(
     pool_size: int | None,
     requester_user_id: int | None,
     exclude_owner_id: str | None,
+    visibilities: Sequence[str] | None,
     exclude_entity_ids: Sequence[int] | None,
     job_id_for_proposal_filter: int | None,
     require_kyc: bool,
@@ -348,7 +410,41 @@ def _retrieve_and_rank_pg(
 
     pg_store = get_pg_store(settings)
     if pg_store is None:
-        return [], {}
+        from cvjd.storage import chroma as chroma_mod
+
+        service = get_service(settings)
+        store = get_store(settings)
+        query_type = "jd" if target_type == "cv" else "cv"
+        query_doc = document_from_payload(
+            str(query.get("id") or query.get("doc_id") or "query"), query_type, query
+        )
+        where = chroma_mod.access_where(exclude_owner_id, visibilities or ("public",))
+        results = service.retriever.retrieve(
+            query_doc,
+            target_type,
+            pool_size=pool_size or settings.recommend_pool_size,
+            top_k=0,
+            where=dict(where) if where is not None else None,
+        )
+        semantic_scores = {r.doc_id: r.semantic for r in results}
+        section_components = {r.doc_id: r.components for r in results}
+        payloads = []
+        for r in results:
+            rec = store.get(r.doc_id)
+            if rec is not None:
+                payloads.append({"id": r.doc_id, **rec["payload"]})
+        payload_by_id = {str(p["id"]): p for p in payloads}
+        recommendations = service.rank_structured(
+            query,
+            target_type,
+            payloads,
+            semantic_scores=semantic_scores,
+            section_components=section_components,
+            top_k=top_k,
+            keyword_scores=keyword_scores,
+            keyword_alpha=keyword_alpha,
+        )
+        return _to_items(recommendations), payload_by_id
 
     query_type = "jd" if target_type == "cv" else "cv"
     query_id = str(query.get("id") or query.get("doc_id") or "query")
@@ -432,9 +528,12 @@ def _attach_explanations(
             job, cv = query, candidate
         else:
             job, cv = candidate, query
-        item["explanation"] = explain_mod.explain_with_llm(
+        exp = explain_mod.explain_with_llm(
             llm_client, settings, dict(job), dict(cv), item
         )
+        exp.pop("prompt_tokens", None)
+        exp.pop("completion_tokens", None)
+        item["explanation"] = exp
 
 
 def _to_items(recommendations) -> list[dict[str, Any]]:
@@ -459,7 +558,9 @@ def _to_items(recommendations) -> list[dict[str, Any]]:
 __all__ = [
     "delete",
     "existing_ready_document",
+    "get_client",
     "get_pg_store",
+    "get_service",
     "get_stateless_service",
     "get_store",
     "index",
