@@ -18,6 +18,10 @@ class Settings:
     embed_model: str
     embed_device: str
     log_level: str
+    port: int = 8003
+    embed_dim: int = 1024
+    database_url: str | None = None
+    feature_flag_cache_ttl_s: float = 5.0
     chroma_path: str | None = None
     recommend_pool_size: int = 100
     recommend_top_k: int = 10
@@ -96,9 +100,19 @@ def load_settings(env: dict | None = None) -> Settings:
         ocr_langs=env.get("OCR_LANGS", "vie+eng").strip() or "vie+eng",
         strict_evidence=_env_bool(env, "STRICT_EVIDENCE", True),
         allow_legacy_doc=_env_bool(env, "ALLOW_LEGACY_DOC", False),
-        embed_model=env.get("EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2").strip(),
+        embed_model=env.get("EMBED_MODEL", "BAAI/bge-m3").strip() or "BAAI/bge-m3",
         embed_device=env.get("EMBED_DEVICE", "cpu").strip() or "cpu",
         log_level=env.get("LOG_LEVEL", "INFO").strip() or "INFO",
+        port=_env_int(env, "PORT", 8003),
+        embed_dim=max(1, _env_int(env, "EMBED_DIM", 1024)),
+        database_url=(
+            env.get("DATABASE_URL", "").strip()
+            or env.get("DIRECT_URL", "").strip()
+            or None
+        ),
+        feature_flag_cache_ttl_s=max(
+            0.0, _env_float(env, "FEATURE_FLAG_CACHE_TTL_S", 5.0)
+        ),
         chroma_path=env.get("CHROMA_PATH", "").strip() or None,
         recommend_pool_size=_env_int(env, "RECOMMEND_POOL_SIZE", 100),
         recommend_top_k=_env_int(env, "RECOMMEND_TOP_K", 10),

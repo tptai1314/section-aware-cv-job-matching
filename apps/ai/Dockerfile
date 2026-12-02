@@ -33,7 +33,10 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app/src
+    PYTHONPATH=/app/src \
+    PORT=8003 \
+    EMBED_MODEL=BAAI/bge-m3 \
+    EMBED_DIM=1024
 
 WORKDIR /app
 
@@ -44,7 +47,7 @@ COPY apps/ai/app app
 COPY src src
 COPY configs configs
 
-EXPOSE 8000
+EXPOSE 8003
 
 # Không chạy healthcheck bằng uvicorn --reload; entrypoint đơn giản.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8003}"]
