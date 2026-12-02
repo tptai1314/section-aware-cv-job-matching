@@ -41,6 +41,7 @@ class ProcessingWorker:
         self.index_lookup = index_lookup
         self._queue: queue.Queue = queue.Queue()
         self._stop = threading.Event()
+        self._paused = threading.Event()
         self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ #
@@ -80,12 +81,24 @@ class ProcessingWorker:
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def pause(self) -> None:
+        self._paused.set()
+
+    def resume(self) -> None:
+        self._paused.clear()
+        self._queue.put("resume")
+
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
     # ------------------------------------------------------------------ #
     # Xử lý
     # ------------------------------------------------------------------ #
 
     def run_once(self) -> bool:
-        """Claim + xử lý tối đa 1 job. Trả False khi không có job tới hạn."""
+        """Claim + xử lý tối đa 1 job. Trả False khi đang tạm dừng hoặc không có job tới hạn."""
+        if self._paused.is_set():
+            return False
         job = self.store.claim_next()
         if job is None:
             return False

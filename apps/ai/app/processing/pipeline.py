@@ -178,6 +178,31 @@ def run(
     warnings: list[str] = []
 
     try:
+        # Fast-path: structured JSON payload queued directly for vector indexing (UC-51.04 / UC-44.02 / UC-44.04)
+        if job.source_kind == "payload" and job.text:
+            store.set_step(job.id, store_mod.STEP_EXTRACTING)
+            import json as _json
+
+            payload = _json.loads(job.text)
+            content_hash = hashlib.sha256(job.text.encode("utf-8")).hexdigest()
+            unchanged = job.content_hash == content_hash
+            store.set_content_hash(job.id, content_hash)
+
+            if (
+                settings.skip_reembed
+                and unchanged
+                and _index_present(index_lookup, job, settings)
+            ):
+                warnings.append("REUSED_INDEX")
+                store.set_step(job.id, store_mod.STEP_FINALIZING)
+                return store.mark_ready(job.id, warnings=warnings)
+
+            store.set_step(job.id, store_mod.STEP_EMBEDDING)
+            record = build_record(job, payload)
+            index_fn([record], settings, version=job.version)
+            store.set_step(job.id, store_mod.STEP_FINALIZING)
+            return store.mark_ready(job.id, warnings=warnings)
+
         store.set_step(job.id, store_mod.STEP_EXTRACTING)
         source = read_source(job, settings)
         warnings.extend(source.warnings)

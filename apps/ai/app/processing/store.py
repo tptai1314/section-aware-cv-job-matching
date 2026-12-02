@@ -596,8 +596,13 @@ class SqliteProcessingStore:
             return self.get(job_id)
 
 
-def make_store(settings) -> SqliteProcessingStore:
-    """Dựng store từ settings; mặc định `data/processing.db` (CWD của service)."""
+def make_store(settings):
+    """Build PostgreSQL processing store when DATABASE_URL is set, else SQLite fallback."""
+    database_url = (getattr(settings, "database_url", None) or "").strip()
+    if database_url:
+        from .pg_store import PostgresProcessingStore
+
+        return PostgresProcessingStore(database_url)
     path = (getattr(settings, "processing_db_path", None) or "data/processing.db").strip()
     return SqliteProcessingStore(path)
 
