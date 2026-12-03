@@ -50,6 +50,14 @@ logger = logging.getLogger("app.recommend")
 
 NEWCOMER_BOOST = 0.03
 
+# 4 Freelance-oriented sections tuned for Frevia marketplace
+FREELANCE_SECTION_WEIGHTS: dict[str, float] = {
+    "skills": 0.40,
+    "experience_projects": 0.30,
+    "role_domain": 0.25,
+    "credentials": 0.05,
+}
+
 
 def get_stateless_service() -> MatchingService:
     """Pure formula MatchingService (no embedder/DB) for Stage 2 hybrid scoring."""
@@ -127,30 +135,132 @@ def reset_cache() -> None:
         _stateless = None
 
 
+def _join_skill_names(items: Any) -> str:
+    if not isinstance(items, Sequence) or isinstance(items, str):
+        return ""
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, Mapping):
+            name = str(item.get("name") or "").strip()
+            if name:
+                out.append(name)
+        elif str(item or "").strip():
+            out.append(str(item).strip())
+    return ", ".join(out)
+
+
+def _format_experience_projects(payload: Mapping[str, Any], doc_type: str) -> str:
+    parts: list[str] = []
+    if doc_type == "cv":
+        for exp in payload.get("experience") or ():
+            if not isinstance(exp, Mapping):
+                continue
+            head = " - ".join(
+                str(v).strip() for v in (exp.get("title"), exp.get("company")) if str(v or "").strip()
+            )
+            desc = str(exp.get("description") or "").strip()
+            line = ": ".join(p for p in (head, desc) if p)
+            if line:
+                parts.append(line)
+        for proj in payload.get("projects") or ():
+            if not isinstance(proj, Mapping):
+                continue
+            title = str(proj.get("name") or proj.get("title") or "").strip()
+            techs = _join_skill_names(proj.get("technologies"))
+            desc = str(proj.get("description") or "").strip()
+            head = " — ".join(p for p in (title, techs) if p)
+            line = ": ".join(p for p in (head, desc) if p)
+            if line:
+                parts.append(line)
+        for legacy in payload.get("legacy_experience") or ():
+            text = str(legacy or "").strip()
+            if text:
+                parts.append(text)
+    else:
+        resps = payload.get("responsibilities")
+        if isinstance(resps, Sequence) and not isinstance(resps, str):
+            parts.extend(str(r).strip() for r in resps if str(r or "").strip())
+        desc = str(payload.get("summary") or payload.get("description") or "").strip()
+        if desc:
+            parts.append(desc)
+    return "\n".join(parts).strip()
+
+
+def _format_credentials(payload: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    langs = _join_skill_names(payload.get("languages"))
+    if langs:
+        parts.append(f"Languages: {langs}")
+    certs = _join_skill_names(payload.get("certifications"))
+    if certs:
+        parts.append(f"Certifications: {certs}")
+    for edu in payload.get("education") or ():
+        if isinstance(edu, Mapping):
+            line = ", ".join(
+                str(v).strip() for v in (edu.get("degree"), edu.get("school")) if str(v or "").strip()
+            )
+            if line:
+                parts.append(line)
+        elif str(edu or "").strip():
+            parts.append(str(edu).strip())
+    return "\n".join(parts).strip()
+
+
 def _compose_document_sections(doc_id: str, doc_type: str, payload: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
-    """Build combined document text and per-section text for BGE-M3 embedding."""
-    doc = document_from_payload(doc_id, doc_type, payload)
+    """Build combined document text and 4 Freelance-oriented sections for BGE-M3 embedding."""
     sections: dict[str, str] = {}
-    for name, value in (getattr(doc, "sections", None) or {}).items():
-        text = str(value or "").strip()
-        if text:
-            sections[str(name)] = text
+
+    # 1. skills
+    if doc_type == "cv":
+        skills_text = _join_skill_names(payload.get("skills"))
+    else:
+        req = _join_skill_names(payload.get("required_skills") or payload.get("skills"))
+        opt = _join_skill_names(payload.get("optional_skills"))
+        skills_text = ", ".join(p for p in (req, opt) if p)
+    if skills_text:
+        sections["skills"] = skills_text
+
+    # 2. experience_projects (CV: experience + portfolio projects <-> JD: responsibilities + description)
+    exp_proj = _format_experience_projects(payload, doc_type)
+    if exp_proj:
+        sections["experience_projects"] = exp_proj
+
+    # 3. role_domain (title + jobCategories + summary/bio)
+    categories = _join_skill_names(payload.get("categories"))
+    role_parts = [
+        str(payload.get("title") or "").strip(),
+        f"Categories: {categories}" if categories else "",
+        str(payload.get("summary") or payload.get("description") or "").strip()[:600],
+    ]
+    role_domain = "\n".join(p for p in role_parts if p).strip()
+    if role_domain:
+        sections["role_domain"] = role_domain
+
+    # 4. credentials (languages + certifications + education; lightweight bonus only)
+    credentials = _format_credentials(payload)
+    if credentials:
+        sections["credentials"] = credentials
+
     combined = "\n".join(f"{k}: {v}" for k, v in sections.items()).strip()
-    if not combined:
-        combined = " ".join(
-            str(payload.get(k) or "").strip()
-            for k in ("title", "summary", "description")
-            if payload.get(k)
-        ).strip()
-    if not combined:
-        skills = payload.get("skills") or payload.get("required_skills") or []
-        if isinstance(skills, list):
-            names = [
-                (s.get("name") if isinstance(s, Mapping) else str(s))
-                for s in skills
-            ]
-            combined = ", ".join(n for n in names if n)
     return combined or doc_id, sections
+
+
+def _weighted_section_semantic(section_scores: Mapping[str, float], fallback_semantic: float) -> float:
+    """Blend section-level similarities using FREELANCE_SECTION_WEIGHTS without penalizing missing credentials."""
+    if not section_scores:
+        return fallback_semantic
+    total_w = 0.0
+    weighted = 0.0
+    for sec_name, score in section_scores.items():
+        w = FREELANCE_SECTION_WEIGHTS.get(sec_name, 0.0)
+        if w > 0.0:
+            weighted += w * float(score)
+            total_w += w
+    if total_w <= 0.0:
+        return fallback_semantic
+    sec_avg = weighted / total_w
+    # Blend 60% section-aware + 40% full-doc HNSW cosine for stability
+    return round(min(1.0, max(0.0, 0.6 * sec_avg + 0.4 * fallback_semantic)), 4)
 
 
 def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
@@ -475,12 +585,12 @@ def _retrieve_and_rank_pg(
     newcomer_ids: set[str] = set()
 
     for hit in hits:
-        semantic_scores[hit.doc_id] = hit.semantic
         sec_scores: dict[str, float] = {}
         for sec_name, q_vec in query_sec_vecs.items():
             c_vec = hit.section_embeddings.get(sec_name)
             if c_vec:
                 sec_scores[sec_name] = round(_cosine(q_vec, c_vec), 4)
+        semantic_scores[hit.doc_id] = _weighted_section_semantic(sec_scores, hit.semantic)
         section_components[hit.doc_id] = sec_scores
         payloads.append({"id": hit.doc_id, **hit.payload})
         if hit.is_newcomer:

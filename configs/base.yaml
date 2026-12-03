@@ -6,39 +6,39 @@ data:
   processed_dir: data/processed
 
 embedding:
-  model_name: sentence-transformers/all-MiniLM-L6-v2   # lightweight 384-dim CPU model
-  dim: 384
+  model_name: BAAI/bge-m3     # multilingual Vi+En 1024-dim model
+  dim: 1024
   device: cpu
   frozen: true
 
 sections:
-  # rule-based section names used for splitting CV/JD
-  skills: ["kỹ năng", "skills"]
-  experience: ["kinh nghiệm", "experience"]
-  education: ["học vấn", "education"]
-  summary: ["tóm tắt", "summary"]
+  # 4 Freelance-oriented sections for Frevia matching
+  skills: ["kỹ năng", "skills", "công nghệ"]
+  experience_projects: ["kinh nghiệm", "dự án", "portfolio", "experience", "projects"]
+  role_domain: ["tiêu đề", "danh mục", "tóm tắt", "summary", "domain"]
+  credentials: ["ngôn ngữ", "chứng chỉ", "học vấn", "languages", "certifications", "education"]
 
 matching:
   method: section_aware   # bm25 | single_vector | chunk_max_sim | section_aware
   pairing: cross           # fixed | cross
-  aggregation: max         # max | mean | weighted
+  aggregation: weighted    # max | mean | weighted
   section_weights:
     skills: 0.40
-    experience: 0.35
-    education: 0.15
-    summary: 0.10
+    experience_projects: 0.30
+    role_domain: 0.25
+    credentials: 0.05
 
 retrieval:
-  pool_size: 100           # candidate pool từ full-text vector
+  pool_size: 100           # candidate pool từ pgvector HNSW
   top_k: 10
   status: READY
   keyword_alpha: 0.5       # trọng số semantic khi fusion với keyword (B5)
 
 ranking:
-  # S_hybrid = Σ w_i * S_i, chuẩn hoá [0,1] (plan §7.2)
+  # S_hybrid = Σ w_i * S_i, chuẩn hoá [0,1] — tuned for Frevia freelance marketplace
   weights:
     semantic: 0.40
-    skills: 0.30
+    skills: 0.35
     experience: 0.15
-    budget: 0.10
+    budget: 0.05
     preferences: 0.05
