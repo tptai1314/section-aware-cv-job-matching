@@ -10,6 +10,9 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from . import errors
 from . import llm as llm_mod
@@ -20,7 +23,8 @@ from .usage_logger import mask_pii_in_obj
 JSON_ONLY_NOTE = "Trả về DUY NHẤT JSON, không kèm giải thích."
 
 EXPLAIN_SCHEMA_DOC = """{
-  "summary": "str (tóm tắt 2-3 câu vì sao CV này phù hợp/không phù hợp job)",
+  "summary": "str (tóm tắt 2-3 câu ngắn gọn theo góc nhìn người xem)",
+  "actionable_tip": "str|null (1 câu gợi ý hành động cụ thể cho người xem)",
   "claims": [
     {
       "statement": "str (khẳng định ngắn)",
@@ -80,19 +84,107 @@ def _haystack(value) -> str:
     return " ".join(json.dumps(value, ensure_ascii=False).split()).lower()
 
 
+_PUNCT_RE = re.compile(r"[^\w\s]+", flags=re.UNICODE)
+
+
+def _norm_tokens(text: str) -> list[str]:
+    cleaned = _PUNCT_RE.sub(" ", text.lower())
+    return [tok for tok in cleaned.split() if tok]
+
+
 def _grounded(haystack: str, evidence: str) -> bool:
+    """Verify evidence against source text with punctuation-tolerant Vietnamese grounding."""
     needle = " ".join(evidence.split()).lower()
-    return bool(needle) and needle in haystack
+    if not needle:
+        return False
+    if needle in haystack:
+        return True
+    # Punctuation-stripped substring check
+    hay_norm = " ".join(_norm_tokens(haystack))
+    needle_tokens = _norm_tokens(evidence)
+    if not needle_tokens:
+        return False
+    needle_norm = " ".join(needle_tokens)
+    if needle_norm in hay_norm:
+        return True
+    # Token overlap >= 80% for multi-word quotes (avoids false 'unknown' on minor Vi formatting diffs)
+    if len(needle_tokens) >= 3:
+        hay_set = set(hay_norm.split())
+        overlap = sum(1 for tok in needle_tokens if tok in hay_set) / len(needle_tokens)
+        return overlap >= 0.80
+    return False
 
 
-def explain_prompt(settings: Settings, job: dict, cv: dict, match: dict | None) -> str:
+def _extract_skill_names(items: Any) -> list[str]:
+    if not isinstance(items, Sequence) or isinstance(items, str):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        raw = item.get("name") if isinstance(item, Mapping) else item
+        name = str(raw or "").strip()
+        key = name.lower()
+        if name and key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
+def compute_skill_overlap(job: Mapping[str, Any], cv: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Deterministic matched/missing skills computed in <1ms before LLM call."""
+    job_skills = _extract_skill_names(job.get("required_skills") or job.get("skills"))
+    cv_skills = _extract_skill_names(cv.get("skills"))
+    for proj in cv.get("projects") or ():
+        if isinstance(proj, Mapping):
+            cv_skills.extend(_extract_skill_names(proj.get("technologies")))
+
+    cv_lower = {s.lower() for s in cv_skills}
+    matched: list[str] = []
+    missing: list[str] = []
+    for skill in job_skills:
+        if skill.lower() in cv_lower:
+            matched.append(skill)
+        else:
+            missing.append(skill)
+    return matched, missing
+
+
+def explain_prompt(
+    settings: Settings,
+    job: dict,
+    cv: dict,
+    match: dict | None,
+    *,
+    viewer_role: str | None = None,
+    matched_skills: Sequence[str] | None = None,
+    missing_skills: Sequence[str] | None = None,
+) -> str:
     job_txt = _preview(job, settings.max_llm_chars // 2)
     cv_txt = _preview(cv, settings.max_llm_chars // 2)
     match_txt = _preview(match, 2000) if match else "Không có số điểm match sẵn có."
+
+    role_note = (
+        "GÓC NHÌN NGƯỜI XEM: Freelancer đang xem job này — viết summary theo hướng tư vấn ứng tuyển "
+        "và actionable_tip gợi ý Freelancer nên nhấn mạnh dự án/kỹ năng nào khi gửi Proposal."
+        if viewer_role == "freelancer"
+        else (
+            "GÓC NHÌN NGƯỜI XEM: Client đang xem ứng viên này — viết summary theo hướng đánh giá ứng viên "
+            "và actionable_tip gợi ý Client nên hỏi/kiểm chứng thêm điểm gì khi phỏng vấn."
+            if viewer_role == "client"
+            else "Viết summary khách quan 2-3 câu và 1 câu actionable_tip hữu ích."
+        )
+    )
+    skills_hint = (
+        f"KỸ NĂNG ĐÃ ĐỐI CHIẾU SẴN (chính xác):\n"
+        f"- Kỹ năng khớp: {', '.join(matched_skills or []) or '(chưa có)'}\n"
+        f"- Kỹ năng job yêu cầu nhưng CV thiếu: {', '.join(missing_skills or []) or '(không thiếu)'}\n"
+    )
     return (
         f"Schema json cần trả về:\n{EXPLAIN_SCHEMA_DOC}\n\n"
         f"{EXPLAIN_RULES}\n"
+        f"{role_note}\n"
         f"{JSON_ONLY_NOTE}\n\n"
+        f"{skills_hint}\n"
         f"{llm_mod.UNTRUSTED_NOTE}\n\n"
         "THÔNG TIN JOB (JSON):\n---\n"
         f"{job_txt}\n---\n\n"
@@ -265,14 +357,25 @@ def rerank_with_llm(client: llm_mod.OllamaClient, settings: Settings,
     return ordered
 
 
-def explain_with_llm(client: llm_mod.OllamaClient, settings: Settings,
-                     job: dict, cv: dict, match: dict | None) -> dict:
-    """Tạo explanation (có PII masking). LLM lỗi -> ready=false (fallback §8.5), không raise."""
+def explain_with_llm(
+    client: llm_mod.OllamaClient,
+    settings: Settings,
+    job: dict,
+    cv: dict,
+    match: dict | None,
+    *,
+    viewer_role: str | None = None,
+) -> dict:
+    """Tạo explanation (có PII masking + skill overlap + role tip). LLM lỗi -> ready=false, không raise."""
     safe_job = mask_pii_in_obj(job)
     safe_cv = mask_pii_in_obj(cv)
+    matched_skills, missing_skills = compute_skill_overlap(safe_job, safe_cv)
     base = {
         "ready": False,
         "summary": None,
+        "actionable_tip": None,
+        "matched_skills": matched_skills,
+        "missing_skills": missing_skills,
         "claims": [],
         "fallback_reason": None,
         "model": settings.ollama_model,
@@ -281,7 +384,15 @@ def explain_with_llm(client: llm_mod.OllamaClient, settings: Settings,
         "completion_tokens": 0,
     }
     try:
-        prompt = explain_prompt(settings, safe_job, safe_cv, match)
+        prompt = explain_prompt(
+            settings,
+            safe_job,
+            safe_cv,
+            match,
+            viewer_role=viewer_role,
+            matched_skills=matched_skills,
+            missing_skills=missing_skills,
+        )
         raw = client.chat(llm_mod.SYSTEM_PROMPT, prompt)
     except errors.ApiError as exc:
         base["fallback_reason"] = exc.detail
@@ -294,9 +405,11 @@ def explain_with_llm(client: llm_mod.OllamaClient, settings: Settings,
     if not claims:
         base["fallback_reason"] = err or "NO_CLAIMS"
         return base
+    tip = (str(raw.get("actionable_tip") or "").strip()[:500]) or None if isinstance(raw, dict) else None
     base.update({
         "ready": True,
         "summary": summary,
+        "actionable_tip": tip,
         "claims": claims[:12],
     })
     return base
@@ -325,7 +438,7 @@ def get_cached_explanation(
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT ready, summary, claims, fallback_reason, model_name,
+                    SELECT ready, summary, actionable_tip, claims, fallback_reason, model_name,
                            prompt_tokens, completion_tokens, duration_ms
                     FROM ai.match_explanations
                     WHERE source_type = %s AND source_id = %s AND source_version = %s
@@ -342,6 +455,7 @@ def get_cached_explanation(
         return {
             "ready": bool(row["ready"]),
             "summary": row.get("summary"),
+            "actionable_tip": row.get("actionable_tip"),
             "claims": claims,
             "fallback_reason": row.get("fallback_reason"),
             "model": str(row.get("model_name") or ""),
@@ -376,14 +490,15 @@ def save_cached_explanation(
                     INSERT INTO ai.match_explanations (
                         source_type, source_id, source_version,
                         target_type, target_id, target_version,
-                        ready, summary, claims, fallback_reason,
+                        ready, summary, actionable_tip, claims, fallback_reason,
                         model_name, prompt_tokens, completion_tokens, duration_ms
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
                     ON CONFLICT (source_type, source_id, source_version, target_type, target_id, target_version)
                     DO UPDATE SET
                         ready = EXCLUDED.ready,
                         summary = EXCLUDED.summary,
+                        actionable_tip = EXCLUDED.actionable_tip,
                         claims = EXCLUDED.claims,
                         fallback_reason = EXCLUDED.fallback_reason,
                         model_name = EXCLUDED.model_name,
@@ -401,6 +516,7 @@ def save_cached_explanation(
                         target_version,
                         bool(result.get("ready")),
                         result.get("summary"),
+                        result.get("actionable_tip"),
                         json.dumps(result.get("claims") or [], ensure_ascii=False),
                         result.get("fallback_reason"),
                         str(result.get("model") or ""),
@@ -427,11 +543,14 @@ def explain_with_cache(
     target_type: str = "cv",
     target_id: str | None = None,
     target_version: str | None = None,
+    viewer_role: str | None = None,
 ) -> dict:
-    """Versioned-cache wrapper for UC-44.05 explanation."""
+    """Versioned-cache wrapper for UC-44.05 explanation (role-aware + skill overlap)."""
+    matched_skills, missing_skills = compute_skill_overlap(job, cv)
     s_id = str(source_id or job.get("id") or "job")
     t_id = str(target_id or cv.get("id") or "cv")
-    s_ver = _resolve_version(source_version, job if source_type == "jd" else cv)
+    role_tag = f":{viewer_role}" if viewer_role else ""
+    s_ver = _resolve_version(source_version, job if source_type == "jd" else cv) + role_tag
     t_ver = _resolve_version(target_version, cv if target_type == "cv" else job)
 
     cached = get_cached_explanation(
@@ -444,12 +563,14 @@ def explain_with_cache(
         target_version=t_ver,
     )
     if cached is not None:
+        cached["matched_skills"] = matched_skills
+        cached["missing_skills"] = missing_skills
         return cached
 
     import time as _time
 
     started = _time.monotonic()
-    result = explain_with_llm(client, settings, job, cv, match)
+    result = explain_with_llm(client, settings, job, cv, match, viewer_role=viewer_role)
     elapsed_ms = int((_time.monotonic() - started) * 1000)
     result["duration_ms"] = elapsed_ms
     save_cached_explanation(

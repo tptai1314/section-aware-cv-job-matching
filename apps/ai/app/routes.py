@@ -429,6 +429,7 @@ async def explain(
         target_type=body.target_type,
         target_id=body.target_id,
         target_version=body.target_version,
+        viewer_role=body.viewer_role,
     )
     elapsed_ms = int((time.monotonic() - started) * 1000)
     cache_hit = bool(result.get("cache_hit"))

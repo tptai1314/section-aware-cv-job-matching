@@ -139,6 +139,7 @@ class ExplainRequest(BaseModel):
     target_id: str | None = None
     target_version: str | None = None
     user_id: int | None = None
+    viewer_role: Literal["freelancer", "client"] | None = None
 
 
 class ExplainClaim(BaseModel):
@@ -156,6 +157,9 @@ class ExplainResponse(BaseModel):
 
     ready: bool
     summary: str | None = Field(default=None, max_length=2000)
+    actionable_tip: str | None = Field(default=None, max_length=500)
+    matched_skills: list[str] = Field(default_factory=list)
+    missing_skills: list[str] = Field(default_factory=list)
     claims: list[ExplainClaim] = Field(default_factory=list, max_length=12)
     fallback_reason: str | None = Field(default=None, max_length=50)
     model: str

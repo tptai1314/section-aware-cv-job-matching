@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.db import canonical_hash, format_vector, parse_entity_id
+from app.explain import _grounded, compute_skill_overlap
 from app.main import create_app
 from app.usage_logger import mask_pii, mask_pii_in_obj
 
@@ -40,6 +41,24 @@ def test_db_helpers():
     assert parse_entity_id("99") == 99
     assert parse_entity_id("invalid") is None
     assert canonical_hash({"b": 2, "a": 1}) == canonical_hash({"a": 1, "b": 2})
+
+
+def test_vi_grounding_and_skill_overlap():
+    haystack = "kinh nghiệm xây dựng api với nestjs, postgresql và docker trong 3 năm."
+    # Minor punctuation differences should still ground
+    assert _grounded(haystack, "xây dựng API với NestJS; PostgreSQL và Docker") is True
+    # Unrelated hallucinated claim must fail grounding
+    assert _grounded(haystack, "kinh nghiệm 5 năm phát triển game Unity C#") is False
+
+    matched, missing = compute_skill_overlap(
+        {"required_skills": [{"name": "TypeScript"}, {"name": "Docker"}, {"name": "PostgreSQL"}]},
+        {
+            "skills": [{"name": "typescript"}],
+            "projects": [{"name": "E-commerce", "technologies": ["PostgreSQL", "Redis"]}],
+        },
+    )
+    assert matched == ["TypeScript", "PostgreSQL"]
+    assert missing == ["Docker"]
 
 
 def test_pii_masking():
