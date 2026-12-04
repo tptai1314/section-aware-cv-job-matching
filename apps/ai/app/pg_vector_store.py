@@ -184,12 +184,13 @@ class PgVectorStore:
         doc_id: str,
         version: int,
         content_hash: str | None = None,
+        embed_model: str | None = None,
     ) -> bool:
         with connect(self.database_url) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT version, content_hash, status
+                    SELECT version, content_hash, embed_model, status
                     FROM ai.document_embeddings
                     WHERE doc_type = %s AND doc_id = %s AND status = 'READY'
                     """,
@@ -198,6 +199,12 @@ class PgVectorStore:
                 row = cur.fetchone()
         if not row:
             return False
+        if embed_model and row.get("embed_model") != embed_model:
+            return False
+        # If content_hash matches an already-indexed READY embedding with the same model,
+        # we can safely skip re-embedding even if a refresh bumped `version`.
+        if content_hash and row.get("content_hash") == content_hash:
+            return True
         if int(row["version"]) < int(version):
             return False
         if content_hash and row.get("content_hash") != content_hash:

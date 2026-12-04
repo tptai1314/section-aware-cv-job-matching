@@ -104,6 +104,17 @@ class PostgresProcessingStore:
         now = time.time()
         with connect(self.database_url) as conn:
             with conn.cursor() as cur:
+                # Active-job deduplication: never enqueue duplicate PENDING/PROCESSING jobs for the same entity
+                cur.execute(
+                    f"SELECT {_SELECT_COLS} FROM ai.processing_jobs "
+                    "WHERE document_type = %s AND document_id = %s AND status IN (%s, %s) "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (document_type, document_id, PENDING, PROCESSING),
+                )
+                active_row = cur.fetchone()
+                if active_row is not None:
+                    return _row_to_record(active_row), True
+
                 cur.execute(
                     f"SELECT {_SELECT_COLS} FROM ai.processing_jobs "
                     "WHERE document_type = %s AND document_id = %s AND version = %s",

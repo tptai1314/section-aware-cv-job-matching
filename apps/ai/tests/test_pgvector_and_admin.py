@@ -129,6 +129,21 @@ def test_feature_flags_kill_switch_and_admin_endpoints(tmp_path):
         assert r.status_code == 202
         job_id = r.json()["job_id"]
 
+        # Active-job deduplication: another refresh with a higher version for the same entity
+        # while the first job is still PENDING returns the same job_id (deduplicated=True)
+        r_dup = client.post(
+            "/internal/jobs/payload",
+            json={
+                "document_type": "jd",
+                "document_id": "jd_10",
+                "version": 45124,
+                "payload": {"title": "Backend Engineer"},
+            },
+        )
+        assert r_dup.status_code == 202
+        assert r_dup.json()["job_id"] == job_id
+        assert r_dup.json()["deduplicated"] is True
+
         r = client.get("/internal/admin/queue")
         assert r.status_code == 200
         assert r.json()["worker_paused"] is True

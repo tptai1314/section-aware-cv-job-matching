@@ -273,6 +273,16 @@ class SqliteProcessingStore:
             raise ValueError(f"invalid version: {version!r}")
         now = time.time()
         with self._lock:
+            # Active-job deduplication: return existing PENDING/PROCESSING job for same (document_type, document_id)
+            active_row = self._ensure_conn().execute(
+                "SELECT * FROM processing_jobs "
+                "WHERE document_type=? AND document_id=? AND status IN (?, ?) "
+                "ORDER BY created_at DESC LIMIT 1",
+                (document_type, document_id, PENDING, PROCESSING),
+            ).fetchone()
+            if active_row is not None:
+                return _row_to_record(active_row), True
+
             existing = self.get_by_doc(document_type, document_id, version)
             if existing is not None:
                 if existing.status in (FAILED, CANCELLED):

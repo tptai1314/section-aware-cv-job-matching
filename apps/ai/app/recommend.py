@@ -355,7 +355,11 @@ def index(documents: Sequence[Mapping[str, Any]], settings, version: int = 1) ->
         rec_version = int(rec.get("version") or version)
         digest = canonical_hash(rec["payload"])
         if getattr(settings, "skip_reembed", True) and pg_store.has_ready_document(
-            rec["type"], rec["id"], rec_version, content_hash=digest
+            rec["type"],
+            rec["id"],
+            rec_version,
+            content_hash=digest,
+            embed_model=settings.embed_model,
         ):
             skipped += 1
             continue
