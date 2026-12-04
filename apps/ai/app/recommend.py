@@ -556,12 +556,21 @@ def _retrieve_and_rank_pg(
 
     query_type = "jd" if target_type == "cv" else "cv"
     query_id = str(query.get("id") or query.get("doc_id") or "query")
-    combined, query_sections = _compose_document_sections(query_id, query_type, query)
 
-    texts = [combined] + list(query_sections.values())
-    vecs = embed_texts(texts, settings)
-    query_vec = vecs[0]
-    query_sec_vecs = dict(zip(query_sections.keys(), vecs[1:]))
+    # Fast-path: reuse pre-computed BGE-M3 vectors from ai.document_embeddings (~15ms vs ~2-3s CPU)
+    stored_vecs = (
+        pg_store.get_document_vectors(query_type, query_id)
+        if query_id != "query"
+        else None
+    )
+    if stored_vecs is not None:
+        query_vec, query_sec_vecs = stored_vecs
+    else:
+        combined, query_sections = _compose_document_sections(query_id, query_type, query)
+        texts = [combined] + list(query_sections.values())
+        vecs = embed_texts(texts, settings)
+        query_vec = vecs[0]
+        query_sec_vecs = dict(zip(query_sections.keys(), vecs[1:]))
 
     hits = pg_store.search_candidates(
         target_type=target_type,

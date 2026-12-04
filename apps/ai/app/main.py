@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -34,6 +35,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         if settings.processing_worker_enabled:
             processing_worker.start()
+
+            def _warmup_embedder() -> None:
+                try:
+                    from .embeddings import get_embedder
+
+                    get_embedder(settings.embed_model, settings.embed_device)
+                    logging.getLogger("app.main").info(
+                        "warmed up embedding model %s", settings.embed_model
+                    )
+                except Exception as exc:
+                    logging.getLogger("app.main").warning(
+                        "embedder warmup skipped (%s: %s)", type(exc).__name__, exc
+                    )
+
+            threading.Thread(
+                target=_warmup_embedder, name="embedder-warmup", daemon=True
+            ).start()
         try:
             yield
         finally:

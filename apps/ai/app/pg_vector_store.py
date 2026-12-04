@@ -146,6 +146,38 @@ class PgVectorStore:
                 row = cur.fetchone()
         return dict(row) if row else None
 
+    def get_document_vectors(
+        self, doc_type: str, doc_id: str
+    ) -> tuple[list[float], dict[str, list[float]]] | None:
+        """Read pre-computed BGE-M3 embedding + section_embeddings to avoid re-encoding on CPU."""
+        with connect(self.database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT embedding::text AS emb_text, section_embeddings
+                    FROM ai.document_embeddings
+                    WHERE doc_type = %s AND doc_id = %s
+                      AND status = 'READY' AND embedding IS NOT NULL
+                    """,
+                    (doc_type, doc_id),
+                )
+                row = cur.fetchone()
+        if not row or not row.get("emb_text"):
+            return None
+        raw = str(row["emb_text"]).strip().strip("[]")
+        if not raw:
+            return None
+        vec = [float(x) for x in raw.split(",")]
+        sections = row.get("section_embeddings") or {}
+        if isinstance(sections, str):
+            sections = json.loads(sections)
+        sec_vecs = {
+            str(k): [float(x) for x in v]
+            for k, v in sections.items()
+            if isinstance(v, list) and v
+        }
+        return vec, sec_vecs
+
     def has_ready_document(
         self,
         doc_type: str,
