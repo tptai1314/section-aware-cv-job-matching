@@ -302,7 +302,7 @@ class JobCreateResponse(BaseModel):
     status: str = Field(pattern="^(PENDING|PROCESSING|READY|FAILED|CANCELLED)$")
     document_type: Literal["cv", "jd"]
     document_id: str
-    version: int = Field(ge=1, le=1000)
+    version: int = Field(ge=1, le=1000000)
     deduplicated: bool = False  # True: dùng lại job đã có cho cùng bản ghi
     created_at: float
 
@@ -371,7 +371,7 @@ class PayloadJobRequest(BaseModel):
 
     document_type: Literal["cv", "jd"]
     document_id: str = Field(min_length=1, max_length=100)
-    version: int = Field(default=1, ge=1, le=100000)
+    version: int = Field(default=1, ge=1, le=1000000)
     owner_id: str | None = Field(default=None, max_length=100)
     visibility: Literal["public", "private", "unlisted"] | None = "public"
     title: str | None = Field(default=None, max_length=150)
@@ -397,7 +397,7 @@ class BulkReindexRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     documents: list[IndexDocument] = Field(min_length=1, max_length=500)
-    version: int = Field(default=1, ge=1, le=100000)
+    version: int = Field(default=1, ge=1, le=1000000)
 
 
 class DebugScoreRequest(BaseModel):

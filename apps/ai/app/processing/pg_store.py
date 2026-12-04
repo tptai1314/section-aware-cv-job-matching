@@ -98,7 +98,7 @@ class PostgresProcessingStore:
             raise ValueError(f"invalid document_type: {document_type!r}")
         if visibility is not None and visibility not in VISIBILITIES:
             raise ValueError(f"invalid visibility: {visibility!r}")
-        if not (0 < version <= 100000):
+        if not (0 < version <= 1000000):
             raise ValueError(f"invalid version: {version!r}")
 
         now = time.time()

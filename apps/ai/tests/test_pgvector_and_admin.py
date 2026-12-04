@@ -122,7 +122,7 @@ def test_feature_flags_kill_switch_and_admin_endpoints(tmp_path):
             json={
                 "document_type": "jd",
                 "document_id": "jd_10",
-                "version": 1,
+                "version": 45123,
                 "payload": {"title": "Backend Engineer"},
             },
         )
