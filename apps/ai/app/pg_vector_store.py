@@ -364,7 +364,7 @@ class PgVectorStore:
                    e.payload,
                    e.section_embeddings,
                    GREATEST(0.0, LEAST(1.0, 1.0 - (e.embedding <=> %s::vector))) AS semantic,
-                   (fp."createdAt" >= NOW() - INTERVAL '14 days') AS is_newcomer
+                   FALSE AS is_newcomer
             FROM ai.document_embeddings e
             JOIN public."FreelancerProfile" fp ON fp.id = e.entity_id
             JOIN public."Profile" pr ON pr.id = fp."profileId"

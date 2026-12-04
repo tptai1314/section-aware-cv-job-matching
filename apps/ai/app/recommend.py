@@ -48,8 +48,6 @@ _stateless: MatchingService | None = None
 
 logger = logging.getLogger("app.recommend")
 
-NEWCOMER_BOOST = 0.03
-
 # 4 Freelance-oriented sections tuned for Frevia marketplace
 FREELANCE_SECTION_WEIGHTS: dict[str, float] = {
     "skills": 0.40,
@@ -582,7 +580,6 @@ def _retrieve_and_rank_pg(
     semantic_scores: dict[str, float] = {}
     section_components: dict[str, dict[str, float]] = {}
     payloads: list[dict[str, Any]] = []
-    newcomer_ids: set[str] = set()
 
     for hit in hits:
         sec_scores: dict[str, float] = {}
@@ -593,8 +590,6 @@ def _retrieve_and_rank_pg(
         semantic_scores[hit.doc_id] = _weighted_section_semantic(sec_scores, hit.semantic)
         section_components[hit.doc_id] = sec_scores
         payloads.append({"id": hit.doc_id, **hit.payload})
-        if hit.is_newcomer:
-            newcomer_ids.add(hit.doc_id)
 
     payload_by_id = {str(p["id"]): p for p in payloads}
     recommendations = get_stateless_service().rank_structured(
@@ -603,21 +598,11 @@ def _retrieve_and_rank_pg(
         payloads,
         semantic_scores=semantic_scores,
         section_components=section_components,
-        top_k=max(top_k, len(payloads)),
+        top_k=top_k,
         keyword_scores=keyword_scores,
         keyword_alpha=keyword_alpha,
     )
-    items = _to_items(recommendations)
-
-    # Cold Start / Newcomer Boost (UC-44.01 / UC-44.03)
-    if apply_cold_start_boost and newcomer_ids:
-        for item in items:
-            if item["id"] in newcomer_ids:
-                item["score"] = round(min(1.0, float(item["score"]) + NEWCOMER_BOOST), 4)
-                item["newcomer_boost"] = True
-        items.sort(key=lambda x: x["score"], reverse=True)
-
-    return items[:top_k], payload_by_id
+    return _to_items(recommendations)[:top_k], payload_by_id
 
 
 def _attach_explanations(
