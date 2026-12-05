@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -996,6 +997,9 @@ async def admin_error_logs(request: Request, limit: int = 50, feature_key: str |
     return {"logs": items}
 
 
+_BULK_REINDEX_LOCK = threading.Lock()
+
+
 @router.get("/internal/admin/queue", include_in_schema=False)
 async def admin_queue_overview(request: Request, status: str | None = None, limit: int = 50):
     settings: Settings = request.app.state.settings
@@ -1007,11 +1011,17 @@ async def admin_queue_overview(request: Request, status: str | None = None, limi
         if hasattr(store, "list_jobs")
         else [r.to_dict() for r in store.list_active()]
     )
+    active_bulk = (
+        await run_in_threadpool(store.active_bulk_reindex_count)
+        if hasattr(store, "active_bulk_reindex_count")
+        else 0
+    )
     pg_store = recommend_mod.get_pg_store(settings)
     embeddings = await run_in_threadpool(pg_store.count_embeddings) if pg_store else {"cv": 0, "jd": 0, "total": 0}
     return {
         "worker_alive": worker.is_alive(),
         "worker_paused": worker.is_paused() if hasattr(worker, "is_paused") else False,
+        "active_bulk_reindex": active_bulk,
         "embeddings": embeddings,
         "stats": stats,
         "jobs": jobs,
@@ -1020,30 +1030,35 @@ async def admin_queue_overview(request: Request, status: str | None = None, limi
 
 @router.post("/internal/admin/queue/pause", include_in_schema=False)
 def admin_queue_pause(request: Request):
+    """BR-10: Idempotent pause — repeated calls produce no state change."""
     worker = request.app.state.processing_worker
-    worker.pause()
-    return {"worker_paused": worker.is_paused()}
+    changed = bool(worker.pause())
+    return {"worker_paused": worker.is_paused(), "changed": changed}
 
 
 @router.post("/internal/admin/queue/resume", include_in_schema=False)
 def admin_queue_resume(request: Request):
     worker = request.app.state.processing_worker
-    worker.resume()
-    return {"worker_paused": worker.is_paused()}
+    changed = bool(worker.resume())
+    return {"worker_paused": worker.is_paused(), "changed": changed}
 
 
 @router.post("/internal/admin/queue/retry-failed", include_in_schema=False)
 async def admin_queue_retry_failed(request: Request):
+    """BR-04 / BR-05 / BR-07 / BR-08: Retry failed tasks without duplicating active entities
+    and WITHOUT resuming a paused worker."""
     store = request.app.state.processing_store
     worker = request.app.state.processing_worker
     retried = await run_in_threadpool(store.retry_all_failed) if hasattr(store, "retry_all_failed") else 0
-    if retried and hasattr(worker, "resume"):
-        worker.resume()
-    return {"retried": retried}
+    paused = worker.is_paused() if hasattr(worker, "is_paused") else False
+    if retried and not paused:
+        worker.submit("retry")
+    return {"retried": retried, "worker_paused": paused}
 
 
 @router.post("/internal/admin/queue/cancel-pending", include_in_schema=False)
 async def admin_queue_cancel_pending(request: Request):
+    """BR-03 / BR-06 / BR-07 / BR-09: Cancel only PENDING tasks (never PROCESSING or CANCELLED)."""
     store = request.app.state.processing_store
     cancelled = await run_in_threadpool(store.cancel_all_pending) if hasattr(store, "cancel_all_pending") else 0
     return {"cancelled": cancelled}
@@ -1051,45 +1066,59 @@ async def admin_queue_cancel_pending(request: Request):
 
 @router.post("/internal/admin/reindex", status_code=202, include_in_schema=False)
 async def admin_bulk_reindex(body: schemas.BulkReindexRequest, request: Request):
-    """Enqueue bulk vector re-indexing jobs into ai.processing_jobs (UC-51.01)."""
+    """BR-01 / BR-02: Enqueue bulk vector re-indexing jobs into ai.processing_jobs.
+    Blocks concurrent bulk re-index runs while a previous run still has PENDING/PROCESSING tasks.
+    Allows enqueuing while worker is paused (tasks stay PENDING until resumed)."""
     store = request.app.state.processing_store
     worker = request.app.state.processing_worker
-    enqueued = 0
-    deduplicated = 0
-    job_ids: list[str] = []
 
-    for doc in body.documents:
-        dumped = doc.model_dump()
-        doc_id = str(dumped.pop("id"))
-        doc_type = str(dumped.pop("type"))
-        owner_id = dumped.pop("owner_id", None)
-        visibility = dumped.pop("visibility", "public")
-        raw_json = json.dumps(dumped, ensure_ascii=False, default=str)
-        create_kwargs = dict(
-            document_type=doc_type,
-            document_id=doc_id,
-            version=body.version,
-            owner_id=str(owner_id) if owner_id is not None else None,
-            visibility=str(visibility) if visibility else "public",
-            source_kind="payload",
-            text=raw_json,
-            title=str(dumped.get("title") or "")[:150] or None,
-        )
-        try:
-            rec, dedup = await run_in_threadpool(
-                lambda kw=create_kwargs: store.create(**kw, job_type="bulk_reindex")
-            )
-        except TypeError:
-            rec, dedup = await run_in_threadpool(lambda kw=create_kwargs: store.create(**kw))
-        job_ids.append(rec.id)
-        if dedup:
-            deduplicated += 1
-        else:
-            enqueued += 1
-        if rec.status == store_mod.PENDING:
-            worker.submit(rec.id)
+    def _enqueue_batch():
+        with _BULK_REINDEX_LOCK:
+            if hasattr(store, "active_bulk_reindex_count") and store.active_bulk_reindex_count() > 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail="BULK_REINDEX_ALREADY_RUNNING",
+                )
+            enqueued = 0
+            deduplicated = 0
+            job_ids: list[str] = []
+            paused = worker.is_paused() if hasattr(worker, "is_paused") else False
+            for doc in body.documents:
+                dumped = doc.model_dump()
+                doc_id = str(dumped.pop("id"))
+                doc_type = str(dumped.pop("type"))
+                owner_id = dumped.pop("owner_id", None)
+                visibility = dumped.pop("visibility", "public")
+                raw_json = json.dumps(dumped, ensure_ascii=False, default=str)
+                create_kwargs = dict(
+                    document_type=doc_type,
+                    document_id=doc_id,
+                    version=body.version,
+                    owner_id=str(owner_id) if owner_id is not None else None,
+                    visibility=str(visibility) if visibility else "public",
+                    source_kind="payload",
+                    text=raw_json,
+                    title=str(dumped.get("title") or "")[:150] or None,
+                )
+                try:
+                    rec, dedup = store.create(**create_kwargs, job_type="bulk_reindex")
+                except TypeError:
+                    rec, dedup = store.create(**create_kwargs)
+                job_ids.append(rec.id)
+                if dedup:
+                    deduplicated += 1
+                else:
+                    enqueued += 1
+                if rec.status == store_mod.PENDING and not paused:
+                    worker.submit(rec.id)
+            return {
+                "enqueued": enqueued,
+                "deduplicated": deduplicated,
+                "total": len(job_ids),
+                "job_ids": job_ids[:20],
+            }
 
-    return {"enqueued": enqueued, "deduplicated": deduplicated, "total": len(job_ids), "job_ids": job_ids[:20]}
+    return await run_in_threadpool(_enqueue_batch)
 
 
 @router.post("/internal/admin/debug-score", include_in_schema=False)

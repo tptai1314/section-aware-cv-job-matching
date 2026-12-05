@@ -42,6 +42,7 @@ class ProcessingWorker:
         self._queue: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._paused = threading.Event()
+        self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ #
@@ -81,12 +82,22 @@ class ProcessingWorker:
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def pause(self) -> None:
-        self._paused.set()
+    def pause(self) -> bool:
+        """BR-10: Idempotent pause. Returns True only if state actually changed."""
+        with self._state_lock:
+            if self._paused.is_set():
+                return False
+            self._paused.set()
+            return True
 
-    def resume(self) -> None:
-        self._paused.clear()
-        self._queue.put("resume")
+    def resume(self) -> bool:
+        """Idempotent resume. Returns True only if state actually changed."""
+        with self._state_lock:
+            if not self._paused.is_set():
+                return False
+            self._paused.clear()
+            self._queue.put("resume")
+            return True
 
     def is_paused(self) -> bool:
         return self._paused.is_set()

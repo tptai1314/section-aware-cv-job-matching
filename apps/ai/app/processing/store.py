@@ -217,6 +217,7 @@ class SqliteProcessingStore:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._bulk_job_ids: set[str] = set()
         # Kết nối LAZY: create_app() không tự tạo thư mục/file DB khi chưa có job nào
         # (tránh rác `data/processing.db` trong test/dev chỉ dựng app để healthcheck).
         self._conn: sqlite3.Connection | None = None
@@ -257,6 +258,7 @@ class SqliteProcessingStore:
         source_ref: str | None = None,
         text: str | None = None,
         title: str | None = None,
+        job_type: str = "index_doc",
     ) -> tuple[JobRecord, bool]:
         """Tạo job; `(record, deduplicated)`.
 
@@ -320,6 +322,8 @@ class SqliteProcessingStore:
             try:
                 self._insert(record)
                 self._conn.commit()
+                if job_type == "bulk_reindex":
+                    self._bulk_job_ids.add(record.id)
             except sqlite3.IntegrityError:
                 # hai request đua tạo cùng bản ghi: trả job vừa được kia (idempotency)
                 self._conn.rollback()
@@ -556,6 +560,65 @@ class SqliteProcessingStore:
                                 updated_at=now)
                 requeued += 1
         return requeued
+
+    def active_bulk_reindex_count(self) -> int:
+        with self._lock:
+            if not self._bulk_job_ids:
+                return 0
+            placeholders = ",".join("?" for _ in self._bulk_job_ids)
+            row = self._ensure_conn().execute(
+                f"SELECT COUNT(*) AS n FROM processing_jobs "
+                f"WHERE id IN ({placeholders}) AND status IN (?, ?)",
+                (*self._bulk_job_ids, PENDING, PROCESSING),
+            ).fetchone()
+            return int(row["n"] if row else 0)
+
+    def retry_all_failed(self) -> int:
+        """BR-04 / BR-07 / BR-08: Retry only latest FAILED task per entity without an active task."""
+        now = time.time()
+        with self._lock:
+            conn = self._ensure_conn()
+            rows = conn.execute(
+                "SELECT id, document_type, document_id FROM processing_jobs "
+                "WHERE status=? ORDER BY updated_at DESC",
+                (FAILED,),
+            ).fetchall()
+            active_rows = conn.execute(
+                "SELECT document_type, document_id FROM processing_jobs "
+                "WHERE status IN (?, ?)",
+                (PENDING, PROCESSING),
+            ).fetchall()
+            active_entities = {(r["document_type"], r["document_id"]) for r in active_rows}
+            retried = 0
+            seen_entities: set[tuple[str, str]] = set()
+            for r in rows:
+                entity = (r["document_type"], r["document_id"])
+                if entity in active_entities or entity in seen_entities:
+                    continue
+                seen_entities.add(entity)
+                cur = conn.execute(
+                    "UPDATE processing_jobs SET status=?, step=?, attempt_count=0, "
+                    "last_error=NULL, next_attempt_at=?, started_at=NULL, "
+                    "finished_at=NULL, duration_ms=NULL, updated_at=? "
+                    "WHERE id=? AND status=?",
+                    (PENDING, STEP_RECEIVED, now, now, r["id"], FAILED),
+                )
+                retried += cur.rowcount
+            conn.commit()
+            return retried
+
+    def cancel_all_pending(self) -> int:
+        """BR-03 / BR-06 / BR-07 / BR-09: Cancel only PENDING tasks."""
+        now = time.time()
+        with self._lock:
+            conn = self._ensure_conn()
+            cur = conn.execute(
+                "UPDATE processing_jobs SET status=?, finished_at=?, updated_at=? "
+                "WHERE status=?",
+                (CANCELLED, now, now, PENDING),
+            )
+            conn.commit()
+            return cur.rowcount
 
     # ------------------------------------------------------------------ #
     # Nội bộ

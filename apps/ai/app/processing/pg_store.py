@@ -280,6 +280,17 @@ class PostgresProcessingStore:
             out.append(rec)
         return out
 
+    def active_bulk_reindex_count(self) -> int:
+        with connect(self.database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS n FROM ai.processing_jobs "
+                    "WHERE job_type = 'bulk_reindex' AND status IN (%s, %s)",
+                    (PENDING, PROCESSING),
+                )
+                row = cur.fetchone()
+        return int((row or {}).get("n") or 0)
+
     def queue_depth(self) -> dict[str, int]:
         counts = {PENDING: 0, PROCESSING: 0}
         with connect(self.database_url) as conn:
@@ -457,12 +468,34 @@ class PostgresProcessingStore:
         )
 
     def retry_all_failed(self) -> int:
+        """BR-04 / BR-07 / BR-08: Atomically retry only the latest FAILED task per entity
+        that does NOT already have an active (PENDING/PROCESSING) task."""
         now = time.time()
         with connect(self.database_url) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    UPDATE ai.processing_jobs
+                    WITH latest_failed AS (
+                        SELECT DISTINCT ON (document_type, document_id) id
+                        FROM ai.processing_jobs j
+                        WHERE j.status = %s
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM ai.processing_jobs active
+                              WHERE active.document_type = j.document_type
+                                AND active.document_id = j.document_id
+                                AND active.status IN (%s, %s)
+                          )
+                        ORDER BY document_type, document_id, updated_at DESC
+                    ),
+                    locked AS (
+                        SELECT j.id
+                        FROM ai.processing_jobs j
+                        JOIN latest_failed lf ON lf.id = j.id
+                        WHERE j.status = %s
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE ai.processing_jobs j
                     SET status = %s,
                         step = %s,
                         progress = %s,
@@ -473,25 +506,45 @@ class PostgresProcessingStore:
                         finished_at = NULL,
                         duration_ms = NULL,
                         updated_at = %s
-                    WHERE status = %s
+                    FROM locked
+                    WHERE j.id = locked.id
                     """,
-                    (PENDING, STEP_RECEIVED, progress_for(PENDING, STEP_RECEIVED), now, now, FAILED),
+                    (
+                        FAILED,
+                        PENDING,
+                        PROCESSING,
+                        FAILED,
+                        PENDING,
+                        STEP_RECEIVED,
+                        progress_for(PENDING, STEP_RECEIVED),
+                        now,
+                        now,
+                    ),
                 )
                 count = cur.rowcount
             conn.commit()
         return count
 
     def cancel_all_pending(self) -> int:
+        """BR-03 / BR-06 / BR-07 / BR-09: Atomically cancel only PENDING tasks
+        (never affects PROCESSING or already CANCELLED tasks)."""
         now = time.time()
         with connect(self.database_url) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    UPDATE ai.processing_jobs
+                    WITH locked AS (
+                        SELECT id
+                        FROM ai.processing_jobs
+                        WHERE status = %s
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE ai.processing_jobs j
                     SET status = %s, finished_at = %s, updated_at = %s
-                    WHERE status = %s
+                    FROM locked
+                    WHERE j.id = locked.id
                     """,
-                    (CANCELLED, now, now, PENDING),
+                    (PENDING, CANCELLED, now, now),
                 )
                 count = cur.rowcount
             conn.commit()
