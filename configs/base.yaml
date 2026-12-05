@@ -36,6 +36,7 @@ retrieval:
 
 ranking:
   # S_hybrid = Σ w_i * S_i, chuẩn hoá [0,1] — tuned for Frevia freelance marketplace
+  min_score: 0.25
   weights:
     semantic: 0.40
     skills: 0.35

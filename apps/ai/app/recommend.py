@@ -615,7 +615,11 @@ def _retrieve_and_rank_pg(
         keyword_scores=keyword_scores,
         keyword_alpha=keyword_alpha,
     )
-    return _to_items(recommendations)[:top_k], payload_by_id
+    min_score = float(getattr(settings, "recommend_min_score", 0.25) or 0.0)
+    filtered = [
+        item for item in _to_items(recommendations) if float(item.get("score") or 0.0) >= min_score
+    ]
+    return filtered[:top_k], payload_by_id
 
 
 def _attach_explanations(

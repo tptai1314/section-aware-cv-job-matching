@@ -25,6 +25,7 @@ class Settings:
     chroma_path: str | None = None
     recommend_pool_size: int = 100
     recommend_top_k: int = 10
+    recommend_min_score: float = 0.25
     internal_api_key: str | None = None
     # Fail-closed cho production: nếu bật mà chưa có INTERNAL_API_KEY -> chặn mọi
     # request tới /internal/* (design §8). Mặc định tắt để dev/test chạy được.
@@ -116,6 +117,9 @@ def load_settings(env: dict | None = None) -> Settings:
         chroma_path=env.get("CHROMA_PATH", "").strip() or None,
         recommend_pool_size=_env_int(env, "RECOMMEND_POOL_SIZE", 100),
         recommend_top_k=_env_int(env, "RECOMMEND_TOP_K", 10),
+        recommend_min_score=max(
+            0.0, min(1.0, _env_float(env, "RECOMMEND_MIN_SCORE", 0.25))
+        ),
         internal_api_key=env.get("INTERNAL_API_KEY", "").strip() or None,
         internal_api_key_required=_env_bool(env, "INTERNAL_API_KEY_REQUIRED", False),
         processing_db_path=env.get("PROCESSING_DB_PATH", "").strip() or None,
