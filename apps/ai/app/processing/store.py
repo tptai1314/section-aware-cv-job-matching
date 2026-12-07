@@ -338,6 +338,7 @@ class SqliteProcessingStore:
                 next_attempt_at=now,
                 created_at=now,
                 updated_at=now,
+                job_type=job_type,
             )
             try:
                 self._insert(record)
@@ -380,6 +381,28 @@ class SqliteProcessingStore:
                 (document_type, document_id, version),
             ).fetchone()
             return _row_to_record(row) if row else None
+
+    def get_active_by_doc(self, document_type: str, document_id: str) -> JobRecord | None:
+        """Return latest PENDING/PROCESSING job for `(document_type, document_id)`."""
+        with self._lock:
+            row = self._ensure_conn().execute(
+                "SELECT * FROM processing_jobs "
+                "WHERE document_type=? AND document_id=? AND status IN (?, ?) "
+                "ORDER BY created_at DESC LIMIT 1",
+                (document_type, document_id, PENDING, PROCESSING),
+            ).fetchone()
+            return _row_to_record(row) if row else None
+
+    def touch(self, job_id: str) -> None:
+        """Heartbeat `updated_at` while a PROCESSING job is actively running."""
+        now = time.time()
+        with self._lock:
+            conn = self._ensure_conn()
+            conn.execute(
+                "UPDATE processing_jobs SET updated_at=? WHERE id=? AND status=?",
+                (now, job_id, PROCESSING),
+            )
+            conn.commit()
 
     def list_active(self) -> list[JobRecord]:
         """Job chưa kết thúc — dùng cho monitoring/reconciliation."""

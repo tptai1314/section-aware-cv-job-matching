@@ -24,12 +24,20 @@ def cv_text_empty() -> ApiError:
     return ApiError(422, "CV_TEXT_EMPTY", "Không trích xuất được nội dung từ file")
 
 
+def cv_not_valid() -> ApiError:
+    return ApiError(
+        422,
+        "CV_NOT_VALID",
+        "Tệp tải lên không có cấu trúc CV hợp lệ (thiếu thông tin kỹ năng, kinh nghiệm và học vấn).",
+    )
+
+
 def cv_encrypted() -> ApiError:
     return ApiError(422, "CV_ENCRYPTED", "PDF có mật khẩu / bị mã hoá")
 
 
 def llm_unavailable() -> ApiError:
-    return ApiError(500, "LLM_UNAVAILABLE", "Không kết nối được Ollama")
+    return ApiError(500, "LLM_UNAVAILABLE", "Không kết nối được dịch vụ LLM")
 
 
 def llm_invalid_output() -> ApiError:

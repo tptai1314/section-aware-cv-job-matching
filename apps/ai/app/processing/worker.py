@@ -54,12 +54,14 @@ class ProcessingWorker:
         """Rà job kẹt (worker cũ chết) rồi chạy thread. Idempotent."""
         if self._thread is not None and self._thread.is_alive():
             return
-        requeued = self.store.requeue_stale(
-            self.settings.job_stale_seconds, self.settings.job_max_attempts
-        )
+        # Single-worker process: no job can legitimately be PROCESSING in this process yet.
+        # Recover any orphaned PROCESSING rows from a previous dead/restarted worker immediately.
+        requeued = self.store.requeue_stale(0, self.settings.job_max_attempts)
         if requeued:
-            logger.warning("requeued %d job kẹt quá %ss", requeued,
-                           self.settings.job_stale_seconds)
+            logger.warning(
+                "startup recovery requeued/failed %d orphaned PROCESSING job(s)",
+                requeued,
+            )
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._loop, name="processing-worker", daemon=True

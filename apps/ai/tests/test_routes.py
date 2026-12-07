@@ -320,3 +320,113 @@ def test_delete_index_route(monkeypatch, client):
 def test_delete_index_route_validates(client):
     r = client.post("/internal/index/delete", json={"documents": []})
     assert r.status_code == 422
+
+
+def test_mask_pii_redacts_cv_sensitive_fields():
+    from app.explain import mask_pii
+
+    raw = (
+        "Nguyen Van A\n"
+        "Email: nguyen.a@example.com\n"
+        "Phone: +84 912 345 678\n"
+        "CCCD: 079099001234\n"
+        "Địa chỉ: 123 Le Loi, District 1, HCMC\n"
+        "Skills: React, TypeScript, NestJS (3 years experience)"
+    )
+    masked = mask_pii(raw)
+    assert masked is not None
+    assert "nguyen.a@example.com" not in masked
+    assert "912 345 678" not in masked
+    assert "079099001234" not in masked
+    assert "123 Le Loi" not in masked
+    assert "[EMAIL]" in masked
+    assert "[PHONE]" in masked
+    assert "[ID]" in masked
+    assert "[ADDRESS]" in masked
+    assert "React, TypeScript, NestJS" in masked
+
+
+def test_validate_cv_structure_rejects_non_cv_documents():
+    import pytest
+    from app import errors
+
+    # Case 1: LLM explicitly flags is_valid_cv=False (e.g. invoice / report)
+    with pytest.raises(errors.ApiError) as exc1:
+        routes_mod.validate_cv_structure(
+            {"is_valid_cv": False},
+            {"skills": [{"name": "Excel"}], "experience": [], "education": [], "projects": []},
+        )
+    assert exc1.value.status == 422
+    assert exc1.value.detail == "CV_NOT_VALID"
+
+    # Case 2: All 4 core sections are empty
+    with pytest.raises(errors.ApiError) as exc2:
+        routes_mod.validate_cv_structure(
+            {"is_valid_cv": True},
+            {"skills": [], "experience": [], "education": [], "projects": []},
+        )
+    assert exc2.value.status == 422
+    assert exc2.value.detail == "CV_NOT_VALID"
+
+    # Case 3: Valid CV passes cleanly
+    routes_mod.validate_cv_structure(
+        {"is_valid_cv": True},
+        {"skills": [{"name": "React"}], "experience": [], "education": [], "projects": []},
+    )
+
+
+def test_parse_cv_pipeline_masks_pii_and_rejects_non_cv():
+    import pytest
+    from app.processing import pipeline, store as store_mod
+
+    seen_prompts: list[str] = []
+
+    class FakeLlm:
+        def __init__(self, reply: dict):
+            self.reply = reply
+
+        def chat(self, system: str, user: str) -> dict:
+            seen_prompts.append(user)
+            return self.reply
+
+    job = store_mod.JobRecord(
+        id="job-non-cv",
+        document_type="cv",
+        document_id="cv_parse_1",
+        version=1,
+        status=store_mod.PROCESSING,
+        step=store_mod.STEP_PARSING,
+        attempt_count=1,
+        next_attempt_at=None,
+        last_error=None,
+        warnings=[],
+        source_kind="text",
+        source_ref=None,
+        text="Invoice #12345 Email: buyer@shop.vn Phone: 0912345678 Total: $500",
+        title=None,
+        owner_id="1",
+        visibility="private",
+        content_hash=None,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+        finished_at=None,
+        duration_ms=None,
+        job_type="parse_cv",
+    )
+    settings = make_settings()
+    warnings: list[str] = []
+
+    with pytest.raises(pipeline.errors.ApiError) as exc:
+        pipeline.parse_payload(
+            job,
+            job.text or "",
+            settings,
+            FakeLlm({"is_valid_cv": False, "skills": [], "experience": [], "education": [], "projects": []}),
+            warnings,
+        )
+    assert exc.value.detail == "CV_NOT_VALID"
+    assert len(seen_prompts) == 1
+    assert "buyer@shop.vn" not in seen_prompts[0]
+    assert "0912345678" not in seen_prompts[0]
+    assert "[EMAIL]" in seen_prompts[0]
+    assert "[PHONE]" in seen_prompts[0]

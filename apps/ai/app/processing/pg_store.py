@@ -430,6 +430,31 @@ class PostgresProcessingStore:
                 row = cur.fetchone()
         return _row_to_record(row) if row else None
 
+    def get_active_by_doc(self, document_type: str, document_id: str) -> JobRecord | None:
+        """Return latest PENDING/PROCESSING job for `(document_type, document_id)`."""
+        with connect(self.database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT {_SELECT_COLS} FROM ai.processing_jobs "
+                    "WHERE document_type = %s AND document_id = %s AND status IN (%s, %s) "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (document_type, document_id, PENDING, PROCESSING),
+                )
+                row = cur.fetchone()
+        return _row_to_record(row) if row else None
+
+    def touch(self, job_id: str) -> None:
+        """Heartbeat `updated_at` while a PROCESSING job is actively running."""
+        now = time.time()
+        with connect(self.database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE ai.processing_jobs SET updated_at = %s "
+                    "WHERE id = %s AND status = %s",
+                    (now, job_id, PROCESSING),
+                )
+            conn.commit()
+
     def list_active(self) -> list[JobRecord]:
         with connect(self.database_url) as conn:
             with conn.cursor() as cur:

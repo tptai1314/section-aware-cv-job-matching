@@ -37,17 +37,27 @@ class Settings:
     processing_files_dir: str | None = None
     processing_worker_enabled: bool = False
     job_max_attempts: int = 3
-    job_stale_seconds: int = 300
+    job_stale_seconds: int = 150
     job_poll_interval_s: float = 1.0
     job_retry_base_delay_s: float = 1.0
     # OQ6: khi lần chạy trước đã index xong (doc, version) và text không đổi thì bỏ
     # qua gọi lại LLM + nhúng lại — retry không tốn thêm token/thời gian (§5.2).
     skip_reembed: bool = True
-    # UC-44.05: Giới hạn số lượt gọi Ollama đồng thời cho AI Match Explanation.
+    # UC-44.05: Giới hạn số lượt gọi LLM đồng thời cho AI Match Explanation.
     explain_max_concurrency: int = 2
+    # Nhà cung cấp LLM: "ollama" (local) hoặc "gemini" (Google Gemini REST API).
+    llm_provider: str = "ollama"
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_models: tuple[str, ...] = (
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+    )
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
 
 
 REQUIRED_ENV = ("OLLAMA_URL", "OLLAMA_MODEL")
+SUPPORTED_LLM_PROVIDERS = ("ollama", "gemini")
 
 
 def _env_int(env: dict, name: str, default: int) -> int:
@@ -89,12 +99,53 @@ def load_settings(env: dict | None = None) -> Settings:
         except ImportError:
             pass
     env = env if env is not None else os.environ
-    missing = sorted(name for name in REQUIRED_ENV if not env.get(name, "").strip())
-    if missing:
-        raise RuntimeError(f"missing required env vars: {', '.join(missing)}")
+    llm_provider = (env.get("LLM_PROVIDER", "ollama").strip().lower() or "ollama")
+    if llm_provider not in SUPPORTED_LLM_PROVIDERS:
+        raise RuntimeError(
+            f"unsupported LLM_PROVIDER={llm_provider!r}; expected one of: {', '.join(SUPPORTED_LLM_PROVIDERS)}"
+        )
+
+    gemini_api_key = env.get("GEMINI_API_KEY", "").strip() or None
+    gemini_model = (
+        env.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    )
+    raw_fallbacks = env.get(
+        "GEMINI_FALLBACK_MODELS", "gemini-3.1-flash-lite,gemini-3-flash-preview"
+    )
+    gemini_fallback_models = tuple(
+        m.strip() for m in raw_fallbacks.split(",") if m.strip()
+    )
+    gemini_base_url = (
+        env.get(
+            "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
+        )
+        .strip()
+        .rstrip("/")
+        or "https://generativelanguage.googleapis.com/v1beta"
+    )
+
+    if llm_provider == "gemini":
+        if not gemini_api_key:
+            raise RuntimeError("missing required env vars: GEMINI_API_KEY")
+        ollama_url = (
+            env.get("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+            or "http://127.0.0.1:11434"
+        )
+        # Keep settings.ollama_model aligned with the active Gemini model so
+        # explanation/CV metadata & cache keys record the actual model used.
+        ollama_model = gemini_model
+    else:
+        missing = sorted(
+            name for name in REQUIRED_ENV if not env.get(name, "").strip()
+        )
+        if missing:
+            raise RuntimeError(f"missing required env vars: {', '.join(missing)}")
+        ollama_url = env["OLLAMA_URL"].strip().rstrip("/")
+        ollama_model = env["OLLAMA_MODEL"].strip()
+
     return Settings(
-        ollama_url=env["OLLAMA_URL"].strip().rstrip("/"),
-        ollama_model=env["OLLAMA_MODEL"].strip(),
+        ollama_url=ollama_url,
+        ollama_model=ollama_model,
         ollama_timeout_s=_env_int(env, "OLLAMA_TIMEOUT_S", 180),
         max_upload_mb=_env_int(env, "MAX_UPLOAD_MB", 10),
         max_pages=_env_int(env, "MAX_PAGES", 20),
@@ -128,9 +179,14 @@ def load_settings(env: dict | None = None) -> Settings:
         processing_files_dir=env.get("PROCESSING_FILES_DIR", "").strip() or None,
         processing_worker_enabled=_env_bool(env, "PROCESSING_WORKER_ENABLED", True),
         job_max_attempts=max(1, _env_int(env, "JOB_MAX_ATTEMPTS", 3)),
-        job_stale_seconds=max(1, _env_int(env, "JOB_STALE_SECONDS", 300)),
+        job_stale_seconds=max(1, _env_int(env, "JOB_STALE_SECONDS", 150)),
         job_poll_interval_s=max(0.01, _env_float(env, "JOB_POLL_INTERVAL_S", 1.0)),
         job_retry_base_delay_s=max(0.0, _env_float(env, "JOB_RETRY_BASE_DELAY_S", 1.0)),
         skip_reembed=_env_bool(env, "PROCESSING_SKIP_REEMBED", True),
         explain_max_concurrency=max(1, _env_int(env, "EXPLAIN_MAX_CONCURRENCY", 2)),
+        llm_provider=llm_provider,
+        gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
+        gemini_fallback_models=gemini_fallback_models,
+        gemini_base_url=gemini_base_url,
     )

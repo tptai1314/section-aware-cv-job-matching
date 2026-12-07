@@ -1,14 +1,17 @@
-"""Client gọi Ollama (spec mục 6)."""
+"""Client gọi LLM — hỗ trợ Ollama (local) và Google Gemini REST API."""
 
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 import httpx
 
 from . import errors
 from .config import Settings
+
+logger = logging.getLogger("app.llm")
 
 SCHEDULER = {"temperature": 0, "top_p": 0.1, "num_ctx": 4096, "seed": 42}
 
@@ -37,9 +40,22 @@ class OllamaClient:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+        self.last_model: str | None = None
+        self._provider = (getattr(settings, "llm_provider", "ollama") or "ollama").lower()
+        base_url = (
+            getattr(settings, "gemini_base_url", "https://generativelanguage.googleapis.com/v1beta")
+            if self._provider == "gemini"
+            else settings.ollama_url
+        )
+        # Cloud Gemini calls should fail fast (<= 45s) instead of stalling 180s on a hung socket.
+        client_timeout = (
+            min(settings.ollama_timeout_s, 45)
+            if self._provider == "gemini"
+            else settings.ollama_timeout_s
+        )
         self._client = httpx.Client(
-            base_url=settings.ollama_url,
-            timeout=settings.ollama_timeout_s,
+            base_url=base_url,
+            timeout=client_timeout,
             follow_redirects=True,
         )
 
@@ -47,6 +63,8 @@ class OllamaClient:
         self._client.close()
 
     def ping(self) -> bool:
+        if self._provider == "gemini":
+            return self._ping_gemini()
         try:
             r = self._client.get("/api/tags", timeout=10)
             if r.status_code != 200:
@@ -59,12 +77,31 @@ class OllamaClient:
         except (httpx.TimeoutException, httpx.TransportError):
             return False
 
+    def _ping_gemini(self) -> bool:
+        api_key = getattr(self.settings, "gemini_api_key", None)
+        if not api_key:
+            return False
+        model = getattr(self.settings, "gemini_model", self.settings.ollama_model)
+        try:
+            r = self._client.get(
+                f"/models/{model}",
+                headers={"x-goog-api-key": api_key},
+                timeout=10,
+            )
+            return r.status_code == 200
+        except (httpx.TimeoutException, httpx.TransportError):
+            return False
+
     def chat(self, system: str, user: str) -> dict:
-        """Gọi /api/chat với format json, retry 1 lần khi JSON hỏng."""
+        """Gọi LLM với format json, retry 1 lần khi JSON hỏng."""
         last_error: Exception | None = None
         for attempt in range(2):
             user_payload = user + RETRY_NOTE if attempt else user
-            content = self._chat_once(system, user_payload)
+            content = (
+                self._chat_once_gemini(system, user_payload)
+                if self._provider == "gemini"
+                else self._chat_once(system, user_payload)
+            )
             if content is None:
                 raise errors.llm_unavailable()
             parsed = self._parse_json(content)
@@ -72,6 +109,115 @@ class OllamaClient:
                 return parsed
             last_error = RuntimeError(f"invalid json: {content[:200]!r}")
         raise errors.llm_invalid_output()
+
+    def _gemini_candidate_models(self) -> list[str]:
+        primary = getattr(self.settings, "gemini_model", self.settings.ollama_model)
+        fallbacks = getattr(self.settings, "gemini_fallback_models", ()) or ()
+        models: list[str] = []
+        for m in (primary, *fallbacks):
+            name = (m or "").strip()
+            if name and name not in models:
+                models.append(name)
+        return models
+
+    def _chat_once_gemini(self, system: str, user: str) -> str | None:
+        api_key = getattr(self.settings, "gemini_api_key", None)
+        if not api_key:
+            logger.error("GEMINI_API_KEY is missing while LLM_PROVIDER=gemini")
+            raise errors.llm_unavailable()
+
+        candidates = self._gemini_candidate_models()
+        last_exc: Exception | None = None
+        for idx, model in enumerate(candidates):
+            gen_config: dict = {
+                "temperature": 0,
+                "topP": 0.1,
+                "responseMimeType": "application/json",
+            }
+            # Keep thinking overhead off/minimal on Flash models for fast, predictable JSON extraction
+            model_lower = model.lower()
+            if "flash" in model_lower:
+                if "2.5" in model_lower:
+                    gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+                elif "3." in model_lower or "3-" in model_lower:
+                    gen_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+
+            payload = {
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": gen_config,
+            }
+            has_next = idx + 1 < len(candidates)
+            try:
+                r = self._client.post(
+                    f"/models/{model}:generateContent",
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            except httpx.TimeoutException:
+                last_exc = errors.llm_timeout()
+                if has_next:
+                    logger.warning(
+                        "Gemini model=%s timed out; falling back to %s",
+                        model,
+                        candidates[idx + 1],
+                    )
+                    continue
+                raise last_exc
+            except httpx.TransportError as exc:
+                logger.error("Gemini transport error (model=%s): %s", model, exc)
+                last_exc = errors.llm_unavailable()
+                if has_next:
+                    continue
+                raise last_exc from exc
+
+            if r.status_code != 200:
+                snippet = r.text[:300]
+                logger.error(
+                    "Gemini API error HTTP %d (model=%s): %s",
+                    r.status_code,
+                    model,
+                    snippet,
+                )
+                last_exc = errors.llm_unavailable()
+                if has_next and r.status_code in (404, 429, 500, 502, 503, 504):
+                    logger.warning(
+                        "Gemini model=%s returned HTTP %d; falling back to %s",
+                        model,
+                        r.status_code,
+                        candidates[idx + 1],
+                    )
+                    continue
+                raise last_exc
+
+            try:
+                body = r.json()
+                usage = body.get("usageMetadata") or {}
+                self.last_usage = {
+                    "prompt_tokens": int(usage.get("promptTokenCount") or 0),
+                    "completion_tokens": int(usage.get("candidatesTokenCount") or 0),
+                }
+                self.last_model = model
+                cand_list = body.get("candidates") or []
+                if not cand_list:
+                    logger.warning("Gemini returned no candidates: %s", str(body)[:300])
+                    return None
+                parts = (cand_list[0].get("content") or {}).get("parts") or []
+                text_chunks = [
+                    p.get("text", "")
+                    for p in parts
+                    if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                ]
+                return "".join(text_chunks) if text_chunks else None
+            except (KeyError, ValueError, TypeError):
+                return None
+
+        if last_exc is not None:
+            raise last_exc
+        raise errors.llm_unavailable()
 
     def _chat_once(self, system: str, user: str) -> str | None:
         # Scale num_ctx dynamically to fit long CVs (up to max_llm_chars) while

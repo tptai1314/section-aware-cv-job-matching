@@ -16,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import threading
+import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,7 +33,7 @@ logger = logging.getLogger("app.processing")
 
 # Mã lỗi coi là vĩnh viễn — retry không cứu được (thiết kế §6)
 PERMANENT_CODES = {"CV_FILE_REQUIRED", "CV_FILE_INVALID", "CV_FILE_TOO_LARGE",
-                   "CV_TEXT_EMPTY", "CV_ENCRYPTED"}
+                   "CV_TEXT_EMPTY", "CV_ENCRYPTED", "CV_NOT_VALID"}
 
 MIN_TEXT_CHARS = 50  # đồng bộ route analyze-cv
 
@@ -116,9 +118,14 @@ def parse_payload(
     from .. import routes as routes_mod  # import trễ: routes phụ thuộc processing.store
 
     if job.document_type == "cv":
+        # Mask PII (email, phone, CCCD, labeled address) before sending CV text to LLM
+        safe_text = routes_mod.explain_mod.mask_pii(cleaned) or cleaned
         data = llm.chat(routes_mod.llm_mod.SYSTEM_PROMPT,
-                        routes_mod._user_cv_prompt(settings, cleaned))
-        return routes_mod.normalize_cv(data, cleaned, settings, warnings)
+                        routes_mod._user_cv_prompt(settings, safe_text))
+        normalized = routes_mod.normalize_cv(data, safe_text, settings, warnings)
+        if getattr(job, "job_type", "index_doc") == "parse_cv":
+            routes_mod.validate_cv_structure(data, normalized)
+        return normalized
     data = llm.chat(routes_mod.llm_mod.SYSTEM_PROMPT,
                     routes_mod._user_job_prompt(settings, job.title, cleaned))
     return routes_mod.normalize_job(data, settings, warnings)
@@ -228,14 +235,32 @@ def run(
             return store.mark_ready(job.id, warnings=warnings)
 
         store.set_step(job.id, store_mod.STEP_PARSING)
-        parse_started = __import__("time").monotonic()
-        payload = parse_payload(job, cleaned, settings, llm, warnings)
-        parse_duration_ms = int((__import__("time").monotonic() - parse_started) * 1000)
+        parse_started = time.monotonic()
+        hb_stop = threading.Event()
+
+        def _heartbeat() -> None:
+            while not hb_stop.wait(15.0):
+                try:
+                    if hasattr(store, "touch"):
+                        store.touch(job.id)
+                except Exception:
+                    pass
+
+        hb_thread = threading.Thread(
+            target=_heartbeat, name=f"job-hb-{job.id[:8]}", daemon=True
+        )
+        hb_thread.start()
+        try:
+            payload = parse_payload(job, cleaned, settings, llm, warnings)
+        finally:
+            hb_stop.set()
+        parse_duration_ms = int((time.monotonic() - parse_started) * 1000)
 
         # UC-07.07: Background CV Parsing stores extracted draft payload into job.meta
         # and skips vector embedding until the freelancer reviews & confirms the draft (BR-CVA-01).
         if getattr(job, "job_type", "index_doc") == "parse_cv":
             deduped_warnings = list(dict.fromkeys(warnings))[:20]
+            actual_model = getattr(llm, "last_model", None) or settings.ollama_model
             parsed_cv = {
                 **payload,
                 "meta": {
@@ -244,7 +269,7 @@ def run(
                     "chars": len(cleaned),
                     "truncated": "TRUNCATED" in deduped_warnings,
                     "ocr_used": source.ocr_used,
-                    "model": settings.ollama_model,
+                    "model": actual_model,
                     "duration_ms": parse_duration_ms,
                     "warnings": deduped_warnings,
                 },

@@ -125,49 +125,22 @@ def _match(a: str, b: str) -> bool:
     return False
 
 
-def _coverage(skills: Sequence[SkillItem], targets: Sequence[SkillItem], allow_related: bool = True) -> float:
-    """Tỷ lệ khối lượng target được phủ, trọng số theo `weight`, hỗ trợ điểm một phần cho kỹ năng liên quan."""
+def _coverage(skills: Sequence[SkillItem], targets: Sequence[SkillItem]) -> float:
+    """Tỷ lệ khối lượng target được phủ theo khớp chính xác / alias (không dùng taxonomy 3 tầng)."""
     total = sum(max(t.weight, 0.0) for t in targets)
     if total <= 0.0:
         return 0.0
     covered = 0.0
     matched_names = set()
 
-    # Nhập taxonomy an toàn
-    tax = None
-    if allow_related:
-        try:
-            from ..data.taxonomy import get_taxonomy
-            tax = get_taxonomy()
-        except Exception:
-            tax = None
-
     for target in targets:
         target_norm = normalize_skill(target.name)
-        matched = False
-
-        # 1. Khớp chính xác hoặc bí danh alias (100% điểm)
         for skill in skills:
             if _match(skill.name, target.name):
                 if target_norm not in matched_names:
                     matched_names.add(target_norm)
                     covered += max(target.weight, 0.0)
-                matched = True
                 break
-
-        # 2. Khớp kỹ năng theo quan hệ phân cấp & ngữ nghĩa trong taxonomy (Lớp 2 + Lớp 3)
-        if not matched and tax is not None:
-            best_rel_weight = 0.0
-            for skill in skills:
-                rel_w = tax.get_effective_relation_weight(skill.name, target.name)
-                if rel_w > best_rel_weight:
-                    best_rel_weight = rel_w
-
-            if best_rel_weight > 0.0:
-                if target_norm not in matched_names:
-                    matched_names.add(target_norm)
-                    covered += best_rel_weight * max(target.weight, 0.0)
-                matched = True
 
     return min(covered / total, 1.0)
 

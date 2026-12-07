@@ -29,6 +29,7 @@ router = APIRouter(dependencies=[Depends(require_internal_token)])
 JSON_ONLY_NOTE = "Trả về DUY NHẤT JSON, không kèm giải thích."
 
 CV_SCHEMA_DOC = """{
+  "is_valid_cv": true|false,
   "skills": [{"name": "str", "proficiency_level": 1..10|null, "confidence": 0..1|null, "evidence": "đoạn text ngắn trong CV"}],
   "experience": [{"title", "company", "start_date": "YYYY-MM|YYYY|null", "end_date": "YYYY-MM|YYYY|null",
                   "is_current": bool, "description", "confidence"}],
@@ -52,6 +53,7 @@ def _user_cv_prompt(settings: Settings, text: str) -> str:
     return (
         f"Schema json cần trả về:\n{CV_SCHEMA_DOC}\n\n"
         "Quy tắc:\n"
+        "- Đặt \"is_valid_cv\": false (và để trống các mảng) nếu văn bản KHÔNG phải là CV/hồ sơ năng lực cá nhân (ví dụ: hóa đơn, báo cáo, bài tập, đề thi, hợp đồng, sách, ảnh chụp màn hình...).\n"
         "- Mỗi skill PHẢI có evidence là đoạn ngắn xuất hiện y hệt trong văn bản CV; không tìm thấy thì loại bỏ.\n"
         "- Không tự chia nhỏ/ghép kỹ năng (ReactJS != React Native). Ngày tháng chỉ lấy khi CV ghi rõ.\n"
         f"{JSON_ONLY_NOTE}\n\n"
@@ -201,6 +203,20 @@ def normalize_cv(data: dict, cv_full_text: str, settings: Settings, warnings: li
     }
 
 
+def validate_cv_structure(raw_llm_data: dict, normalized: dict) -> None:
+    """Reject non-CV documents (invoices, reports, homework, screenshots) instead of returning an empty draft."""
+    if raw_llm_data.get("is_valid_cv") is False:
+        raise errors.cv_not_valid()
+    has_core_content = bool(
+        normalized.get("skills")
+        or normalized.get("experience")
+        or normalized.get("education")
+        or normalized.get("projects")
+    )
+    if not has_core_content:
+        raise errors.cv_not_valid()
+
+
 def _norm_job_skill(item) -> dict | None:
     if not isinstance(item, dict):
         return None
@@ -299,10 +315,12 @@ async def analyze_cv(
             cleaned = cleaned[: settings.max_llm_chars]
             warnings.append("TRUNCATED")
 
+        masked = explain_mod.mask_pii(cleaned) or cleaned
         data = await run_in_threadpool(
-            client.chat, llm_mod.SYSTEM_PROMPT, _user_cv_prompt(settings, cleaned)
+            client.chat, llm_mod.SYSTEM_PROMPT, _user_cv_prompt(settings, masked)
         )
-        body = normalize_cv(data, cleaned, settings, warnings)
+        body = normalize_cv(data, masked, settings, warnings)
+        validate_cv_structure(data, body)
         elapsed_ms = int((time.monotonic() - started) * 1000)
     except errors.ApiError:
         raise
@@ -860,6 +878,32 @@ def reconcile_processing_jobs(request: Request):
     )
 
 
+@router.get("/internal/jobs/active", response_model=schemas.JobStatusResponse)
+def get_active_processing_job(
+    document_type: str,
+    document_id: str,
+    request: Request,
+):
+    """Look up any currently active (PENDING/PROCESSING) job for an entity.
+
+    Declared BEFORE `/internal/jobs/{job_id}` so the dynamic route does not shadow it.
+    """
+    settings: Settings = request.app.state.settings
+    store = request.app.state.processing_store
+    doc_type = (document_type or "").strip().lower()
+    doc_id = (document_id or "").strip()
+    if not doc_type or not doc_id:
+        raise errors.job_not_found()
+    record = (
+        store.get_active_by_doc(doc_type, doc_id)
+        if hasattr(store, "get_active_by_doc")
+        else None
+    )
+    if record is None:
+        raise errors.job_not_found()
+    return _status_response(record, settings)
+
+
 @router.get("/internal/jobs/{job_id}", response_model=schemas.JobStatusResponse)
 def get_processing_job(job_id: str, request: Request):
     """Trạng thái xử lý để NestJS poll `/api/cvs/:id/processing-status`."""
@@ -973,7 +1017,8 @@ async def stream_job_progress(job_id: str, request: Request):
 
     async def event_gen():
         last_signature: tuple | None = None
-        deadline = time.monotonic() + 180.0
+        last_emit = time.monotonic()
+        deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             if await request.is_disconnected():
                 break
@@ -982,10 +1027,22 @@ async def stream_job_progress(job_id: str, request: Request):
                 yield f"event: error\ndata: {json.dumps({'detail': 'JOB_NOT_FOUND'})}\n\n"
                 break
             payload = _status_response(rec, settings).model_dump()
-            sig = (payload["status"], payload["step"], payload["progress"], payload["last_error"])
+            sig = (
+                payload["status"],
+                payload["step"],
+                payload["progress"],
+                payload["attempt_count"],
+                payload["last_error"],
+            )
+            now_mono = time.monotonic()
             if sig != last_signature:
                 yield f"event: progress\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 last_signature = sig
+                last_emit = now_mono
+            elif now_mono - last_emit >= 10.0:
+                # Periodic SSE comment keeps BFF/proxy/browser connections alive during long LLM calls
+                yield ": keep-alive\n\n"
+                last_emit = now_mono
             if rec.status in store_mod.TERMINAL_STATUSES:
                 yield f"event: done\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 break

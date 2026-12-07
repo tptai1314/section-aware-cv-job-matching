@@ -20,22 +20,28 @@ from .config import Settings
 from .db import canonical_hash, connect
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_CCCD_12_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
 _PHONE_RE = re.compile(
     r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?)?\d{3,4}[\s.-]?\d{3,4}(?!\d)"
 )
 _CCCD_RE = re.compile(r"\b\d{9,12}\b")
+_ADDRESS_LINE_RE = re.compile(
+    r"(?im)^([ \t]*(?:address|địa\s*chỉ|dia\s*chi|home\s*address)[ \t]*[:：][ \t]*).+$"
+)
 
 
 def mask_pii(text: str | None) -> str | None:
-    """Redact emails, phone numbers, and 9-12 digit IDs before LLM calls."""
+    """Redact emails, phone numbers, 9-12 digit IDs, and labeled addresses before LLM calls."""
     if text is None:
         return None
     out = _EMAIL_RE.sub("[EMAIL]", str(text))
+    out = _CCCD_12_RE.sub("[ID]", out)
     out = _PHONE_RE.sub(
         lambda m: "[PHONE]" if sum(c.isdigit() for c in m.group(0)) >= 9 else m.group(0),
         out,
     )
     out = _CCCD_RE.sub("[ID]", out)
+    out = _ADDRESS_LINE_RE.sub(r"\1[ADDRESS]", out)
     return out
 
 

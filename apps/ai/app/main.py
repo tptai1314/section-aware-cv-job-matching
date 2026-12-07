@@ -24,6 +24,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     logging.basicConfig(level=settings.log_level)
 
     llm_client = llm_mod.OllamaClient(settings)
+    logging.getLogger("app.main").info(
+        "LLM provider=%s model=%s", settings.llm_provider, settings.ollama_model
+    )
     processing_store = make_store(settings)
     processing_worker = ProcessingWorker(processing_store, settings, llm_client)
     feature_flags = FeatureFlagManager(
