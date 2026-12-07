@@ -13,10 +13,10 @@ from . import db as db_mod
 from . import errors, routes
 from . import llm as llm_mod
 from .config import Settings, load_settings
+from .explain_tasks import ExplainTaskManager
 from .feature_flags import FeatureFlagManager
 from .processing.store import make_store
 from .processing.worker import ProcessingWorker
-from .usage_logger import UsageLogger
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -29,7 +29,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     feature_flags = FeatureFlagManager(
         settings.database_url, ttl_s=settings.feature_flag_cache_ttl_s
     )
-    usage_logger = UsageLogger(settings.database_url)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -65,7 +64,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.processing_store = processing_store
     app.state.processing_worker = processing_worker
     app.state.feature_flags = feature_flags
-    app.state.usage_logger = usage_logger
+    app.state.explain_manager = ExplainTaskManager(
+        max_concurrency=settings.explain_max_concurrency
+    )
 
     app.include_router(routes.router)
 

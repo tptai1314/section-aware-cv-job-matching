@@ -38,7 +38,7 @@ _SELECT_COLS = (
     "id, document_type, document_id, version, status, step, attempt_count, "
     "next_attempt_at, last_error, content_hash, source_kind, source_ref, text, title, "
     "owner_id, visibility, warnings, created_at, updated_at, started_at, finished_at, "
-    "duration_ms"
+    "duration_ms, job_type, meta"
 )
 
 
@@ -46,6 +46,12 @@ def _row_to_record(row: dict[str, Any]) -> JobRecord:
     warnings = row.get("warnings")
     if isinstance(warnings, str):
         warnings = json.loads(warnings)
+    meta = row.get("meta")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = {}
     return JobRecord(
         id=str(row["id"]),
         document_type=str(row["document_type"]),
@@ -69,6 +75,8 @@ def _row_to_record(row: dict[str, Any]) -> JobRecord:
         started_at=float(row["started_at"]) if row.get("started_at") is not None else None,
         finished_at=float(row["finished_at"]) if row.get("finished_at") is not None else None,
         duration_ms=int(row["duration_ms"]) if row.get("duration_ms") is not None else None,
+        job_type=str(row.get("job_type") or "index_doc"),
+        meta=dict(meta) if isinstance(meta, dict) else {},
     )
 
 
@@ -106,13 +114,29 @@ class PostgresProcessingStore:
             with conn.cursor() as cur:
                 # Active-job deduplication: never enqueue duplicate PENDING/PROCESSING jobs for the same entity
                 cur.execute(
-                    f"SELECT {_SELECT_COLS} FROM ai.processing_jobs "
+                    f"SELECT {_SELECT_COLS}, job_type FROM ai.processing_jobs "
                     "WHERE document_type = %s AND document_id = %s AND status IN (%s, %s) "
                     "ORDER BY created_at DESC LIMIT 1",
                     (document_type, document_id, PENDING, PROCESSING),
                 )
                 active_row = cur.fetchone()
                 if active_row is not None:
+                    # Promote a queued bulk_reindex job when an interactive refresh/index arrives
+                    if (
+                        active_row["status"] == PENDING
+                        and active_row.get("job_type") == "bulk_reindex"
+                        and job_type != "bulk_reindex"
+                    ):
+                        cur.execute(
+                            f"UPDATE ai.processing_jobs "
+                            "SET job_type = %s, updated_at = %s "
+                            "WHERE id = %s AND status = %s "
+                            f"RETURNING {_SELECT_COLS}",
+                            (job_type, now, active_row["id"], PENDING),
+                        )
+                        promoted = cur.fetchone()
+                        conn.commit()
+                        return _row_to_record(promoted or active_row), True
                     return _row_to_record(active_row), True
 
                 cur.execute(
@@ -172,7 +196,21 @@ class PostgresProcessingStore:
                         updated = cur.fetchone()
                         conn.commit()
                         return (_row_to_record(updated) if updated else existing), True
-                    return existing, True
+                    if job_type in ("refresh_match", "bulk_reindex"):
+                        # Avoid silently skipping a refresh/reindex if a cyclic timestamp version collides with an old READY job
+                        cur.execute(
+                            "SELECT COALESCE(MAX(version), 0) AS max_ver "
+                            "FROM ai.processing_jobs "
+                            "WHERE document_type = %s AND document_id = %s",
+                            (document_type, document_id),
+                        )
+                        max_ver = int((cur.fetchone() or {}).get("max_ver") or 0)
+                        if max_ver < 1000000:
+                            version = max_ver + 1
+                        else:
+                            return existing, True
+                    else:
+                        return existing, True
 
                 job_id = uuid.uuid4().hex
                 try:
@@ -222,6 +260,154 @@ class PostgresProcessingStore:
                     if raced is None:
                         raise
                     return raced, True
+
+    def create_bulk(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        job_type: str = "bulk_reindex",
+    ) -> list[tuple[JobRecord, bool]]:
+        """Insert a batch of jobs in ONE DB connection & transaction (avoids N+1 Supabase round-trips)
+        and auto-bumps colliding versions so previous READY jobs never silently suppress a bulk re-index."""
+        if not items:
+            return []
+
+        now = time.time()
+        doc_ids = list({str(it["document_id"]) for it in items})
+        results: list[tuple[JobRecord, bool]] = []
+
+        with connect(self.database_url) as conn:
+            with conn.cursor() as cur:
+                # 1. Fetch all currently active (PENDING/PROCESSING) jobs for these document_ids
+                cur.execute(
+                    f"SELECT {_SELECT_COLS} FROM ai.processing_jobs "
+                    "WHERE status IN (%s, %s) AND document_id = ANY(%s) "
+                    "ORDER BY created_at DESC",
+                    (PENDING, PROCESSING, doc_ids),
+                )
+                active_by_key: dict[tuple[str, str], JobRecord] = {}
+                for row in cur.fetchall():
+                    rec = _row_to_record(row)
+                    key = (rec.document_type, rec.document_id)
+                    if key not in active_by_key:
+                        active_by_key[key] = rec
+
+                # 2. Fetch max version per (document_type, document_id) to guarantee zero UNIQUE collisions
+                cur.execute(
+                    "SELECT document_type, document_id, COALESCE(MAX(version), 0) AS max_ver "
+                    "FROM ai.processing_jobs "
+                    "WHERE document_id = ANY(%s) "
+                    "GROUP BY document_type, document_id",
+                    (doc_ids,),
+                )
+                max_ver_by_key: dict[tuple[str, str], int] = {
+                    (str(r["document_type"]), str(r["document_id"])): int(r["max_ver"] or 0)
+                    for r in cur.fetchall()
+                }
+
+                insert_params: list[tuple[Any, ...]] = []
+                pending_records: list[tuple[int, JobRecord]] = []
+
+                for it in items:
+                    document_type = str(it["document_type"])
+                    document_id = str(it["document_id"])
+                    if document_type not in PG_DOC_TYPES:
+                        raise ValueError(f"invalid document_type: {document_type!r}")
+                    visibility = it.get("visibility")
+                    if visibility is not None and visibility not in VISIBILITIES:
+                        raise ValueError(f"invalid visibility: {visibility!r}")
+                    req_version = int(it.get("version") or 1)
+                    if not (0 < req_version <= 1000000):
+                        raise ValueError(f"invalid version: {req_version!r}")
+
+                    key = (document_type, document_id)
+                    if key in active_by_key:
+                        results.append((active_by_key[key], True))
+                        continue
+
+                    existing_max = max_ver_by_key.get(key, 0)
+                    effective_version = (
+                        existing_max + 1
+                        if req_version <= existing_max and existing_max < 1000000
+                        else req_version
+                    )
+                    max_ver_by_key[key] = effective_version
+
+                    job_id = uuid.uuid4().hex
+                    source_kind = str(it.get("source_kind") or "payload")
+                    source_ref = it.get("source_ref")
+                    text = it.get("text")
+                    title = it.get("title")
+                    owner_id = it.get("owner_id")
+                    meta_json = json.dumps(it.get("meta") or {}, ensure_ascii=False)
+
+                    rec = JobRecord(
+                        id=job_id,
+                        document_type=document_type,
+                        document_id=document_id,
+                        version=effective_version,
+                        status=PENDING,
+                        step=STEP_RECEIVED,
+                        attempt_count=0,
+                        next_attempt_at=now,
+                        source_kind=source_kind,
+                        source_ref=source_ref,
+                        text=text,
+                        title=title,
+                        owner_id=owner_id,
+                        visibility=visibility,
+                        warnings=[],
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    active_by_key[key] = rec
+                    idx = len(results)
+                    results.append((rec, False))
+                    pending_records.append((idx, rec))
+                    insert_params.append(
+                        (
+                            job_id,
+                            job_type,
+                            document_type,
+                            document_id,
+                            effective_version,
+                            PENDING,
+                            STEP_RECEIVED,
+                            progress_for(PENDING, STEP_RECEIVED),
+                            now,
+                            source_kind,
+                            source_ref,
+                            text,
+                            title,
+                            owner_id,
+                            visibility,
+                            meta_json,
+                            now,
+                            now,
+                        )
+                    )
+
+                if insert_params:
+                    cur.executemany(
+                        """
+                        INSERT INTO ai.processing_jobs (
+                            id, job_type, document_type, document_id, version,
+                            status, step, progress, attempt_count, next_attempt_at,
+                            source_kind, source_ref, text, title, owner_id,
+                            visibility, warnings, meta, created_at, updated_at
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, 0, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, '[]'::jsonb, %s::jsonb, %s, %s
+                        )
+                        ON CONFLICT (document_type, document_id, version) DO NOTHING
+                        """,
+                        insert_params,
+                    )
+            conn.commit()
+        return results
 
     def get(self, job_id: str) -> JobRecord | None:
         with connect(self.database_url) as conn:
@@ -374,7 +560,13 @@ class PostgresProcessingStore:
                 SELECT id
                 FROM ai.processing_jobs
                 WHERE status = %s AND next_attempt_at <= %s
-                ORDER BY created_at ASC
+                ORDER BY
+                    CASE job_type
+                        WHEN 'refresh_match' THEN 0
+                        WHEN 'bulk_reindex' THEN 2
+                        ELSE 1
+                    END ASC,
+                    created_at ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
@@ -405,8 +597,16 @@ class PostgresProcessingStore:
     def set_content_hash(self, job_id: str, content_hash: str) -> JobRecord:
         return self._apply(job_id, content_hash=content_hash)
 
-    def mark_ready(self, job_id: str, warnings: list[str] | None = None) -> JobRecord:
+    def mark_ready(
+        self,
+        job_id: str,
+        warnings: list[str] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> JobRecord:
         now = time.time()
+        extra: dict[str, Any] = {}
+        if meta is not None:
+            extra["meta"] = meta
         return self._apply(
             job_id,
             status=READY,
@@ -416,6 +616,7 @@ class PostgresProcessingStore:
             finished_at=now,
             _duration=True,
             _require=PROCESSING,
+            **extra,
         )
 
     def mark_failed(self, job_id: str, last_error: str) -> JobRecord:
@@ -623,8 +824,8 @@ class PostgresProcessingStore:
                 set_parts: list[str] = []
                 values: list[Any] = []
                 for col, val in updates.items():
-                    if col == "warnings":
-                        set_parts.append("warnings = %s::jsonb")
+                    if col in ("warnings", "meta"):
+                        set_parts.append(f"{col} = %s::jsonb")
                         values.append(json.dumps(val, ensure_ascii=False))
                     else:
                         set_parts.append(f"{col} = %s")

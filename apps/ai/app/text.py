@@ -28,7 +28,9 @@ def temp_file(raw: bytes):
 
 def sniff(kind: str, head: bytes) -> bool:
     if kind == "pdf":
-        return head.startswith(b"%PDF-")
+        # Per ISO 32000-1 (PDF spec), real-world PDF generators may emit BOM or
+        # leading whitespace/bytes before `%PDF-` within the first 1024 bytes.
+        return b"%PDF-" in head[:1024]
     if kind == "docx":
         return head.startswith(b"PK\x03\x04")  # zip container; entry word/document.xml check sau
     if kind == "doc":
@@ -54,7 +56,7 @@ async def read_upload(upload, settings: Settings) -> tuple[bytes, str]:
     raw = await upload.read(limit + 1)
     if len(raw) > limit:
         raise errors.cv_file_too_large()
-    kind = classify(raw[:16], settings.allow_legacy_doc)
+    kind = classify(raw[:1024], settings.allow_legacy_doc)
     if kind == "docx":
         # zip hợp lệ phải có word/document.xml
         import zipfile

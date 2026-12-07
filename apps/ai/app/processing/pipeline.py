@@ -80,7 +80,7 @@ def read_source(job: JobRecord, settings: Settings) -> Source:
     except OSError as exc:
         raise PermanentError("SOURCE_MISSING", f"không đọc được file nguồn: {exc}") from exc
 
-    kind = text_mod.classify(raw[:16], settings.allow_legacy_doc)
+    kind = text_mod.classify(raw[:1024], settings.allow_legacy_doc)
     if kind == "docx":  # zip hợp lệ phải có word/document.xml (đồng bộ read_upload)
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as zf:
@@ -228,7 +228,30 @@ def run(
             return store.mark_ready(job.id, warnings=warnings)
 
         store.set_step(job.id, store_mod.STEP_PARSING)
+        parse_started = __import__("time").monotonic()
         payload = parse_payload(job, cleaned, settings, llm, warnings)
+        parse_duration_ms = int((__import__("time").monotonic() - parse_started) * 1000)
+
+        # UC-07.07: Background CV Parsing stores extracted draft payload into job.meta
+        # and skips vector embedding until the freelancer reviews & confirms the draft (BR-CVA-01).
+        if getattr(job, "job_type", "index_doc") == "parse_cv":
+            deduped_warnings = list(dict.fromkeys(warnings))[:20]
+            parsed_cv = {
+                **payload,
+                "meta": {
+                    "source": source.label,
+                    "pages": source.pages,
+                    "chars": len(cleaned),
+                    "truncated": "TRUNCATED" in deduped_warnings,
+                    "ocr_used": source.ocr_used,
+                    "model": settings.ollama_model,
+                    "duration_ms": parse_duration_ms,
+                    "warnings": deduped_warnings,
+                },
+            }
+            merged_meta = {**(getattr(job, "meta", None) or {}), "parsed_cv": parsed_cv}
+            store.set_step(job.id, store_mod.STEP_FINALIZING)
+            return store.mark_ready(job.id, warnings=deduped_warnings, meta=merged_meta)
 
         store.set_step(job.id, store_mod.STEP_EMBEDDING)
         record = build_record(job, payload)

@@ -10,7 +10,7 @@ import httpx
 from . import errors
 from .config import Settings
 
-SCHEDULER = {"temperature": 0, "top_p": 0.1, "num_ctx": 8192, "seed": 42}
+SCHEDULER = {"temperature": 0, "top_p": 0.1, "num_ctx": 4096, "seed": 42}
 
 SYSTEM_PROMPT = (
     "Bạn là bộ trích xuất thông tin CV/JD. Chỉ trích xuất thông tin CÓ TRONG VĂN BẢN. "
@@ -74,11 +74,21 @@ class OllamaClient:
         raise errors.llm_invalid_output()
 
     def _chat_once(self, system: str, user: str) -> str | None:
+        # Scale num_ctx dynamically to fit long CVs (up to max_llm_chars) while
+        # keeping short explain/rerank calls fast on 4096 tokens.
+        est_tokens = (len(system) + len(user)) // 3 + 1536
+        if est_tokens <= 4096:
+            num_ctx = 4096
+        elif est_tokens <= 8192:
+            num_ctx = 8192
+        else:
+            num_ctx = 16384
         payload = {
             "model": self.settings.ollama_model,
             "stream": False,
+            "think": False,
             "format": "json",
-            "options": SCHEDULER,
+            "options": {**SCHEDULER, "num_ctx": num_ctx},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},

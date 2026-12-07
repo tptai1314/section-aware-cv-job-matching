@@ -141,31 +141,3 @@ INSERT INTO ai.feature_flags (feature_key, display_name, is_enabled) VALUES
     ('recommended_freelancers', 'Recommended Freelancers',  TRUE),
     ('match_explanation',       'AI Match Explanation',     TRUE)
 ON CONFLICT (feature_key) DO NOTHING;
-
--- ============================================================
--- 6. AI Usage & Error Logs (UC-51.03)
--- ============================================================
-CREATE TABLE IF NOT EXISTS ai.usage_logs (
-    id                BIGSERIAL PRIMARY KEY,
-    feature_key       TEXT NOT NULL,
-    source            TEXT NOT NULL DEFAULT 'api' CHECK (source IN ('api', 'worker')),
-    model_name        TEXT,
-    status            TEXT NOT NULL DEFAULT 'SUCCESS'
-                      CHECK (status IN ('SUCCESS', 'ERROR', 'TIMEOUT', 'BLOCKED_KILL_SWITCH')),
-    cache_hit         BOOLEAN NOT NULL DEFAULT FALSE,
-    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
-    completion_tokens INTEGER NOT NULL DEFAULT 0,
-    total_tokens      INTEGER NOT NULL DEFAULT 0,
-    latency_ms        INTEGER NOT NULL DEFAULT 0,
-    error_code        TEXT,
-    error_message     TEXT,
-    user_id           INTEGER,
-    entity_ref        TEXT,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_created_at
-    ON ai.usage_logs (created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_feature_status
-    ON ai.usage_logs (feature_key, status, created_at DESC);

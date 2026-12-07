@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 
 from ..config import Settings
 from . import pipeline as pipeline_mod
@@ -160,6 +161,8 @@ class ProcessingWorker:
 
     def _loop(self) -> None:
         poll = max(0.01, self.settings.job_poll_interval_s)
+        reconcile_every = min(30.0, max(5.0, self.settings.job_stale_seconds / 2.0))
+        last_reconcile = time.monotonic()
         while not self._stop.is_set():
             try:
                 ran = self.run_once()
@@ -168,6 +171,21 @@ class ProcessingWorker:
                 ran = False
             if ran:
                 continue  # còn job dồn thì xử lý liền, không chờ poll
+            now_mono = time.monotonic()
+            if not self._paused.is_set() and (now_mono - last_reconcile) >= reconcile_every:
+                last_reconcile = now_mono
+                try:
+                    requeued = self.store.requeue_stale(
+                        self.settings.job_stale_seconds, self.settings.job_max_attempts
+                    )
+                    if requeued:
+                        logger.warning(
+                            "periodic reconcile requeued %d stale PROCESSING job(s)",
+                            requeued,
+                        )
+                        continue
+                except Exception:
+                    logger.exception("periodic stale reconcile failed")
             try:
                 self._queue.get(timeout=poll)
             except queue.Empty:

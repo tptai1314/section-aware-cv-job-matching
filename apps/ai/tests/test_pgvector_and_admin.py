@@ -6,9 +6,8 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.db import canonical_hash, format_vector, parse_entity_id
-from app.explain import _grounded, compute_skill_overlap
+from app.explain import _grounded, compute_skill_overlap, mask_pii, mask_pii_in_obj
 from app.main import create_app
-from app.usage_logger import mask_pii, mask_pii_in_obj
 
 
 def _make_settings(tmp_path) -> Settings:
@@ -175,7 +174,3 @@ def test_feature_flags_kill_switch_and_admin_endpoints(tmp_path):
         )
         assert r.status_code == 200
         assert r.json()["dismissed"] is True
-
-        r = client.get("/internal/admin/usage-summary?days=1")
-        assert r.status_code == 200
-        assert "cache_hit_rate" in r.json()

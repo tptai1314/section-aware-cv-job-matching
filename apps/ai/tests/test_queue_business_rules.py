@@ -128,3 +128,194 @@ def test_br04_br05_br07_br08_retry_failed_dedup_and_paused_worker(tmp_path):
         assert c.status_code == 200
         assert c.json()["cancelled"] == 2  # cv_10 bulk pending + cv_20 retried pending
         assert store.get(j20_fail.id).status == store_mod.CANCELLED
+
+
+def test_refresh_match_prioritized_over_bulk_reindex(tmp_path):
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        store = app.state.processing_store
+
+        # Admin triggers bulk reindex with 3 docs
+        r_bulk = client.post(
+            "/internal/admin/reindex",
+            json={
+                "version": 1,
+                "documents": [
+                    {"id": "jd_1", "type": "jd", "title": "Job 1"},
+                    {"id": "jd_2", "type": "jd", "title": "Job 2"},
+                    {"id": "cv_2", "type": "cv", "title": "CV 2"},
+                ],
+            },
+        )
+        assert r_bulk.status_code == 202
+
+        # Freelancer triggers interactive refresh for a new CV (cv_1)
+        r_refresh = client.post(
+            "/internal/jobs/payload",
+            json={
+                "document_type": "cv",
+                "document_id": "cv_1",
+                "version": 2,
+                "payload": {"title": "CV 1"},
+                "job_type": "refresh_match",
+            },
+        )
+        assert r_refresh.status_code == 202
+
+        # Freelancer cv_2 (already queued in bulk_reindex) clicks refresh -> promoted!
+        r_promote = client.post(
+            "/internal/jobs/payload",
+            json={
+                "document_type": "cv",
+                "document_id": "cv_2",
+                "version": 2,
+                "payload": {"title": "CV 2"},
+                "job_type": "refresh_match",
+            },
+        )
+        assert r_promote.status_code == 202
+        assert r_promote.json()["deduplicated"] is True
+
+        # Interactive refresh jobs must be claimed before remaining bulk_reindex jobs
+        claimed_1 = store.claim_next()
+        claimed_2 = store.claim_next()
+        claimed_3 = store.claim_next()
+        assert {claimed_1.document_id, claimed_2.document_id} == {"cv_1", "cv_2"}
+        assert claimed_3.document_id == "jd_1"
+
+
+def test_refresh_match_preflight_blocks_when_disabled_or_paused(tmp_path):
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        store = app.state.processing_store
+
+        # 1. Admin disables best_matches kill switch -> refresh_match for CV blocked with 503 AI_FEATURE_DISABLED
+        r_off = client.patch(
+            "/internal/admin/feature-flags/best_matches",
+            json={"is_enabled": False, "reason": "Scheduled maintenance"},
+        )
+        assert r_off.status_code == 200
+
+        r_cv = client.post(
+            "/internal/jobs/payload",
+            json={
+                "document_type": "cv",
+                "document_id": "cv_99",
+                "version": 1,
+                "payload": {"title": "Dev"},
+                "job_type": "refresh_match",
+            },
+        )
+        assert r_cv.status_code == 503
+        assert r_cv.json()["detail"] == "AI_FEATURE_DISABLED"
+        assert store.queue_depth()["PENDING"] == 0
+
+        # Re-enable best_matches, disable recommended_freelancers -> JD refresh_match blocked
+        client.patch(
+            "/internal/admin/feature-flags/best_matches",
+            json={"is_enabled": True},
+        )
+        client.patch(
+            "/internal/admin/feature-flags/recommended_freelancers",
+            json={"is_enabled": False, "reason": "Admin off"},
+        )
+        r_jd = client.post(
+            "/internal/jobs/payload",
+            json={
+                "document_type": "jd",
+                "document_id": "jd_99",
+                "version": 1,
+                "payload": {"title": "Job"},
+                "job_type": "refresh_match",
+            },
+        )
+        assert r_jd.status_code == 503
+        assert r_jd.json()["detail"] == "AI_FEATURE_DISABLED"
+        assert store.queue_depth()["PENDING"] == 0
+
+        # 2. Admin pauses worker -> interactive refresh_match blocked with 503 AI_WORKER_PAUSED
+        client.patch(
+            "/internal/admin/feature-flags/recommended_freelancers",
+            json={"is_enabled": True},
+        )
+        client.post("/internal/admin/queue/pause")
+
+        r_paused = client.post(
+            "/internal/jobs/payload",
+            json={
+                "document_type": "cv",
+                "document_id": "cv_99",
+                "version": 2,
+                "payload": {"title": "Dev"},
+                "job_type": "refresh_match",
+            },
+        )
+        assert r_paused.status_code == 503
+        assert r_paused.json()["detail"] == "AI_WORKER_PAUSED"
+        assert store.queue_depth()["PENDING"] == 0
+
+        # Resume worker -> refresh_match now succeeds
+        client.post("/internal/admin/queue/resume")
+        r_ok = client.post(
+            "/internal/jobs/payload",
+            json={
+                "document_type": "cv",
+                "document_id": "cv_99",
+                "version": 3,
+                "payload": {"title": "Dev"},
+                "job_type": "refresh_match",
+            },
+        )
+        assert r_ok.status_code == 202
+        assert store.queue_depth()["PENDING"] == 1
+
+
+def test_bulk_reindex_multi_chunk_continuation_and_br01_isolation(tmp_path):
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        # Chunk 0 of batch-A succeeds
+        r0 = client.post(
+            "/internal/admin/reindex",
+            json={
+                "version": 1,
+                "batch_id": "batch-A",
+                "batch_index": 0,
+                "documents": [{"id": "jd_1", "type": "jd", "title": "Job 1"}],
+            },
+        )
+        assert r0.status_code == 202
+        assert r0.json()["enqueued"] == 1
+
+        # Chunk 1 of SAME batch-A succeeds instead of hitting 409
+        r1 = client.post(
+            "/internal/admin/reindex",
+            json={
+                "version": 1,
+                "batch_id": "batch-A",
+                "batch_index": 1,
+                "documents": [{"id": "cv_1", "type": "cv", "title": "CV 1"}],
+            },
+        )
+        assert r1.status_code == 202
+        assert r1.json()["enqueued"] == 1
+
+        # Different concurrent batch-B (even with batch_index=1) MUST still be blocked with 409 (BR-01)
+        r_other = client.post(
+            "/internal/admin/reindex",
+            json={
+                "version": 2,
+                "batch_id": "batch-B",
+                "batch_index": 1,
+                "documents": [{"id": "jd_2", "type": "jd", "title": "Job 2"}],
+            },
+        )
+        assert r_other.status_code == 409
+        assert r_other.json()["detail"] == "BULK_REINDEX_ALREADY_RUNNING"
+
+        # Prune orphans endpoint responds cleanly
+        r_prune = client.post(
+            "/internal/admin/prune-orphans",
+            json={"active_cv_ids": ["cv_1"], "active_jd_ids": ["jd_1"]},
+        )
+        assert r_prune.status_code == 200
+        assert r_prune.json() == {"deleted": 0}

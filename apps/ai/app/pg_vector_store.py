@@ -130,6 +130,38 @@ class PgVectorStore:
             conn.commit()
         return deleted
 
+    def prune_orphans(
+        self,
+        *,
+        active_cv_ids: list[str],
+        active_jd_ids: list[str],
+    ) -> int:
+        """Delete stale embeddings for jobs/profiles that are no longer open/active."""
+        deleted = 0
+        with connect(self.database_url) as conn:
+            with conn.cursor() as cur:
+                if active_cv_ids:
+                    cur.execute(
+                        "DELETE FROM ai.document_embeddings "
+                        "WHERE doc_type = 'cv' AND NOT (doc_id = ANY(%s))",
+                        (active_cv_ids,),
+                    )
+                else:
+                    cur.execute("DELETE FROM ai.document_embeddings WHERE doc_type = 'cv'")
+                deleted += cur.rowcount
+
+                if active_jd_ids:
+                    cur.execute(
+                        "DELETE FROM ai.document_embeddings "
+                        "WHERE doc_type = 'jd' AND NOT (doc_id = ANY(%s))",
+                        (active_jd_ids,),
+                    )
+                else:
+                    cur.execute("DELETE FROM ai.document_embeddings WHERE doc_type = 'jd'")
+                deleted += cur.rowcount
+            conn.commit()
+        return deleted
+
     def get_document(self, doc_type: str, doc_id: str) -> dict[str, Any] | None:
         with connect(self.database_url) as conn:
             with conn.cursor() as cur:

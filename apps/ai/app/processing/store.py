@@ -107,6 +107,8 @@ class JobRecord:
     started_at: float | None = None
     finished_at: float | None = None
     duration_ms: int | None = None
+    job_type: str = "index_doc"
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -118,7 +120,7 @@ _COLUMNS = (
     "id, document_type, document_id, version, status, step, attempt_count, "
     "next_attempt_at, last_error, content_hash, source_kind, source_ref, text, title, "
     "owner_id, visibility, warnings, created_at, updated_at, started_at, finished_at, "
-    "duration_ms"
+    "duration_ms, job_type, meta"
 )
 
 _DDL = """
@@ -144,7 +146,9 @@ CREATE TABLE IF NOT EXISTS processing_jobs (
     updated_at    REAL NOT NULL,
     started_at    REAL,
     finished_at   REAL,
-    duration_ms   INTEGER
+    duration_ms   INTEGER,
+    job_type      TEXT NOT NULL DEFAULT 'index_doc',
+    meta          TEXT NOT NULL DEFAULT '{}'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_processing_jobs_doc
     ON processing_jobs (document_type, document_id, version);
@@ -161,6 +165,13 @@ def _row_to_record(row: sqlite3.Row) -> JobRecord:
     except (TypeError, ValueError):
         warnings = []
     data["warnings"] = [str(w) for w in warnings] if isinstance(warnings, list) else []
+    raw_meta = data.pop("meta", None)
+    try:
+        meta = json.loads(raw_meta) if isinstance(raw_meta, str) and raw_meta else {}
+    except (TypeError, ValueError):
+        meta = {}
+    data["meta"] = meta if isinstance(meta, dict) else {}
+    data["job_type"] = str(data.get("job_type") or "index_doc")
     return JobRecord(**data)
 
 
@@ -218,6 +229,7 @@ class SqliteProcessingStore:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._bulk_job_ids: set[str] = set()
+        self._refresh_job_ids: set[str] = set()
         # Kết nối LAZY: create_app() không tự tạo thư mục/file DB khi chưa có job nào
         # (tránh rác `data/processing.db` trong test/dev chỉ dựng app để healthcheck).
         self._conn: sqlite3.Connection | None = None
@@ -283,6 +295,14 @@ class SqliteProcessingStore:
                 (document_type, document_id, PENDING, PROCESSING),
             ).fetchone()
             if active_row is not None:
+                if (
+                    active_row["status"] == PENDING
+                    and active_row["id"] in self._bulk_job_ids
+                    and job_type != "bulk_reindex"
+                ):
+                    self._bulk_job_ids.discard(active_row["id"])
+                    if job_type == "refresh_match":
+                        self._refresh_job_ids.add(active_row["id"])
                 return _row_to_record(active_row), True
 
             existing = self.get_by_doc(document_type, document_id, version)
@@ -324,6 +344,8 @@ class SqliteProcessingStore:
                 self._conn.commit()
                 if job_type == "bulk_reindex":
                     self._bulk_job_ids.add(record.id)
+                elif job_type == "refresh_match":
+                    self._refresh_job_ids.add(record.id)
             except sqlite3.IntegrityError:
                 # hai request đua tạo cùng bản ghi: trả job vừa được kia (idempotency)
                 self._conn.rollback()
@@ -336,6 +358,7 @@ class SqliteProcessingStore:
     def _insert(self, record: JobRecord) -> None:
         data = record.to_dict()
         data["warnings"] = json.dumps(record.warnings, ensure_ascii=False)
+        data["meta"] = json.dumps(record.meta or {}, ensure_ascii=False)
         placeholders = ", ".join(f":{name}" for name in data)
         self._conn.execute(
             f"INSERT INTO processing_jobs ({', '.join(data)}) VALUES ({placeholders})",
@@ -440,14 +463,22 @@ class SqliteProcessingStore:
         with self._lock:
             conn = self._ensure_conn()
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT id FROM processing_jobs WHERE status=? AND next_attempt_at<=? "
-                "ORDER BY created_at LIMIT 1",
+                "ORDER BY created_at",
                 (PENDING, now),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            if not rows:
                 conn.commit()
                 return None
+            row = min(
+                rows,
+                key=lambda r: (
+                    0
+                    if r["id"] in self._refresh_job_ids
+                    else (2 if r["id"] in self._bulk_job_ids else 1)
+                ),
+            )
             cursor = conn.execute(
                 "UPDATE processing_jobs SET status=?, attempt_count=attempt_count+1, "
                 "started_at=COALESCE(started_at, ?), updated_at=? "
@@ -469,7 +500,15 @@ class SqliteProcessingStore:
     def set_content_hash(self, job_id: str, content_hash: str) -> JobRecord:
         return self._apply(job_id, content_hash=content_hash, _require=PROCESSING)
 
-    def mark_ready(self, job_id: str, warnings: list[str] | None = None) -> JobRecord:
+    def mark_ready(
+        self,
+        job_id: str,
+        warnings: list[str] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> JobRecord:
+        extra: dict[str, Any] = {}
+        if meta is not None:
+            extra["meta"] = meta
         return self._apply(
             job_id,
             status=READY,
@@ -477,6 +516,7 @@ class SqliteProcessingStore:
             finished_at=time.time(),
             _duration=True,
             _require=PROCESSING,
+            **extra,
         )
 
     def mark_failed(self, job_id: str, last_error: str) -> JobRecord:
@@ -660,6 +700,8 @@ class SqliteProcessingStore:
             updates["updated_at"] = now
             if "warnings" in updates:
                 updates["warnings"] = json.dumps(updates["warnings"], ensure_ascii=False)
+            if "meta" in updates:
+                updates["meta"] = json.dumps(updates["meta"] or {}, ensure_ascii=False)
             assignments = ", ".join(f"{name}=?" for name in updates)
             values = list(updates.values()) + [job_id]
             conn.execute(

@@ -18,7 +18,43 @@ from . import errors
 from . import llm as llm_mod
 from .config import Settings
 from .db import canonical_hash, connect
-from .usage_logger import mask_pii_in_obj
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?)?\d{3,4}[\s.-]?\d{3,4}(?!\d)"
+)
+_CCCD_RE = re.compile(r"\b\d{9,12}\b")
+
+
+def mask_pii(text: str | None) -> str | None:
+    """Redact emails, phone numbers, and 9-12 digit IDs before LLM calls."""
+    if text is None:
+        return None
+    out = _EMAIL_RE.sub("[EMAIL]", str(text))
+    out = _PHONE_RE.sub(
+        lambda m: "[PHONE]" if sum(c.isdigit() for c in m.group(0)) >= 9 else m.group(0),
+        out,
+    )
+    out = _CCCD_RE.sub("[ID]", out)
+    return out
+
+
+def mask_pii_in_obj(value: Any) -> Any:
+    """Recursively mask PII strings inside dicts/lists without mutating input."""
+    if isinstance(value, str):
+        return mask_pii(value)
+    if isinstance(value, list):
+        return [mask_pii_in_obj(v) for v in value]
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_lower = str(k).lower()
+            if key_lower in ("email", "phone", "phonenumber", "phone_number", "cccd", "id_number", "address"):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = mask_pii_in_obj(v)
+        return out
+    return value
 
 JSON_ONLY_NOTE = "Trả về DUY NHẤT JSON, không kèm giải thích."
 

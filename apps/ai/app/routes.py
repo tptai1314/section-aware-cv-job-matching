@@ -16,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from . import embeddings as emb_mod
 from . import errors, normalize, schemas
 from . import explain as explain_mod
+from . import explain_tasks as explain_tasks_mod
 from . import llm as llm_mod
 from . import recommend as recommend_mod
 from . import text as text_mod
@@ -269,32 +270,7 @@ def _enforce_feature_flag(request: Request, feature_key: str, background_tasks: 
         return
     flag = flags.get_flag(feature_key)
     if not flag.get("is_enabled", True):
-        usage = getattr(request.app.state, "usage_logger", None)
-        if usage is not None and background_tasks is not None:
-            background_tasks.add_task(
-                usage.log,
-                feature_key=feature_key,
-                source="api",
-                status="BLOCKED_KILL_SWITCH",
-                error_code="AI_FEATURE_DISABLED",
-                error_message=flag.get("reason"),
-                user_id=user_id,
-            )
         raise errors.ai_feature_disabled(feature_key, flag.get("reason"))
-
-
-def _log_usage(
-    request: Request,
-    background_tasks: BackgroundTasks | None,
-    **kwargs,
-) -> None:
-    usage = getattr(request.app.state, "usage_logger", None)
-    if usage is None:
-        return
-    if background_tasks is not None:
-        background_tasks.add_task(usage.log, **kwargs)
-    else:
-        usage.log(**kwargs)
 
 
 @router.post("/api/v1/ai/analyze-cv", response_model=schemas.CvResponse)
@@ -328,30 +304,7 @@ async def analyze_cv(
         )
         body = normalize_cv(data, cleaned, settings, warnings)
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        usage_counts = getattr(client, "last_usage", None) or {}
-        _log_usage(
-            request,
-            background_tasks,
-            feature_key="parse_cv",
-            source="api",
-            model_name=settings.ollama_model,
-            status="SUCCESS",
-            prompt_tokens=int(usage_counts.get("prompt_tokens") or 0),
-            completion_tokens=int(usage_counts.get("completion_tokens") or 0),
-            latency_ms=elapsed_ms,
-        )
-    except errors.ApiError as exc:
-        _log_usage(
-            request,
-            background_tasks,
-            feature_key="parse_cv",
-            source="api",
-            model_name=settings.ollama_model,
-            status="TIMEOUT" if exc.status == 504 else "ERROR",
-            latency_ms=int((time.monotonic() - started) * 1000),
-            error_code=exc.detail,
-            error_message=exc.message,
-        )
+    except errors.ApiError:
         raise
 
     meta = schemas.Meta(
@@ -406,52 +359,96 @@ async def embeddings(body: schemas.EmbeddingsRequest, request: Request):
     return schemas.EmbeddingsResponse(model=settings.embed_model, dim=len(vectors[0]), vectors=vectors)
 
 
+def _get_explain_manager(request: Request) -> explain_tasks_mod.ExplainTaskManager:
+    manager = getattr(request.app.state, "explain_manager", None)
+    if manager is None:
+        settings: Settings = request.app.state.settings
+        manager = explain_tasks_mod.ExplainTaskManager(
+            max_concurrency=getattr(settings, "explain_max_concurrency", 2)
+        )
+        request.app.state.explain_manager = manager
+    return manager
+
+
+def _resolve_explain_cache_keys(body: schemas.ExplainRequest) -> tuple[str, str, str, str]:
+    s_id = str(body.source_id or body.job.get("id") or "job")
+    t_id = str(body.target_id or body.cv.get("id") or "cv")
+    role_tag = f":{body.viewer_role}" if body.viewer_role else ""
+    s_ver = (
+        explain_mod._resolve_version(
+            body.source_version, body.job if body.source_type == "jd" else body.cv
+        )
+        + role_tag
+    )
+    t_ver = explain_mod._resolve_version(
+        body.target_version, body.cv if body.target_type == "cv" else body.job
+    )
+    return s_id, s_ver, t_id, t_ver
+
+
 @router.post("/internal/explain", response_model=schemas.ExplainResponse, include_in_schema=False)
 async def explain(
     body: schemas.ExplainRequest,
     request: Request,
     background_tasks: BackgroundTasks,
 ):
-    """Evidence-grounded explanation with versioned PG cache + PII masking (UC-44.05)."""
+    """Evidence-grounded explanation with versioned PG cache, PII masking, in-flight dedup & semaphore (UC-44.05)."""
     settings: Settings = request.app.state.settings
     client: llm_mod.OllamaClient = request.app.state.llm
     _enforce_feature_flag(request, "match_explanation", background_tasks, user_id=body.user_id)
     started = time.monotonic()
-    result = await run_in_threadpool(
-        explain_mod.explain_with_cache,
-        client,
-        settings,
-        body.job,
-        body.cv,
-        body.match,
+
+    safe_job = explain_mod.mask_pii_in_obj(body.job)
+    safe_cv = explain_mod.mask_pii_in_obj(body.cv)
+    matched_skills, missing_skills = explain_mod.compute_skill_overlap(safe_job, safe_cv)
+    s_id, s_ver, t_id, t_ver = _resolve_explain_cache_keys(body)
+
+    cached = await run_in_threadpool(
+        explain_mod.get_cached_explanation,
+        settings.database_url,
         source_type=body.source_type,
-        source_id=body.source_id,
-        source_version=body.source_version,
+        source_id=s_id,
+        source_version=s_ver,
         target_type=body.target_type,
-        target_id=body.target_id,
-        target_version=body.target_version,
+        target_id=t_id,
+        target_version=t_ver,
+    )
+    if cached is not None:
+        cached["matched_skills"] = matched_skills
+        cached["missing_skills"] = missing_skills
+        cached["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return cached
+
+    manager = _get_explain_manager(request)
+    dedup_key = explain_tasks_mod.make_explain_key(
+        source_type=body.source_type,
+        source_id=s_id,
+        source_version=s_ver,
+        target_type=body.target_type,
+        target_id=t_id,
+        target_version=t_ver,
+    )
+    inflight_job, _reused = manager.get_or_start(
+        key=dedup_key,
+        client=client,
+        settings=settings,
+        safe_job=safe_job,
+        safe_cv=safe_cv,
+        match=body.match,
+        matched_skills=matched_skills,
+        missing_skills=missing_skills,
+        source_type=body.source_type,
+        source_id=s_id,
+        source_version=s_ver,
+        target_type=body.target_type,
+        target_id=t_id,
+        target_version=t_ver,
         viewer_role=body.viewer_role,
     )
-    elapsed_ms = int((time.monotonic() - started) * 1000)
-    cache_hit = bool(result.get("cache_hit"))
-    prompt_tokens = int(result.pop("prompt_tokens", 0) or 0)
-    completion_tokens = int(result.pop("completion_tokens", 0) or 0)
-    result["duration_ms"] = elapsed_ms
-    _log_usage(
-        request,
-        background_tasks,
-        feature_key="match_explanation",
-        source="api",
-        model_name=settings.ollama_model,
-        status="SUCCESS" if result.get("ready") else "ERROR",
-        cache_hit=cache_hit,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        latency_ms=elapsed_ms,
-        error_code=None if result.get("ready") else result.get("fallback_reason"),
-        user_id=body.user_id,
-        entity_ref=f"{body.source_id or 'job'}:{body.target_id or 'cv'}",
-    )
+    result = await manager.await_job(inflight_job)
+    result.pop("prompt_tokens", None)
+    result.pop("completion_tokens", None)
+    result["duration_ms"] = int((time.monotonic() - started) * 1000)
     return result
 
 
@@ -461,60 +458,137 @@ async def explain_stream(
     request: Request,
     background_tasks: BackgroundTasks,
 ):
-    """SSE token/chunk streaming for AI Match Explanation (UC-44.05)."""
+    """SSE real-time stage progress + token/chunk streaming decoupled from background LLM task (UC-44.05)."""
     settings: Settings = request.app.state.settings
     client: llm_mod.OllamaClient = request.app.state.llm
+    manager = _get_explain_manager(request)
     _enforce_feature_flag(request, "match_explanation", background_tasks, user_id=body.user_id)
 
     async def event_gen():
         started = time.monotonic()
-        yield f"event: status\ndata: {json.dumps({'stage': 'checking_cache'})}\n\n"
-        result = await run_in_threadpool(
-            explain_mod.explain_with_cache,
-            client,
-            settings,
-            body.job,
-            body.cv,
-            body.match,
+
+        safe_job = explain_mod.mask_pii_in_obj(body.job)
+        safe_cv = explain_mod.mask_pii_in_obj(body.cv)
+        matched_skills, missing_skills = explain_mod.compute_skill_overlap(safe_job, safe_cv)
+        s_id, s_ver, t_id, t_ver = _resolve_explain_cache_keys(body)
+        dedup_key = explain_tasks_mod.make_explain_key(
             source_type=body.source_type,
-            source_id=body.source_id,
-            source_version=body.source_version,
+            source_id=s_id,
+            source_version=s_ver,
             target_type=body.target_type,
-            target_id=body.target_id,
-            target_version=body.target_version,
+            target_id=t_id,
+            target_version=t_ver,
         )
+
+        # Fast-path 1: If a background task for this exact match is ALREADY running,
+        # skip Stage 1 (15%) & Stage 2 (30%) and resume directly at its current live stage.
+        existing_inflight = manager.get_inflight(dedup_key)
+        result = None
+
+        if existing_inflight is not None:
+            sub_queue = existing_inflight.subscribe(resumed=True)
+            try:
+                while True:
+                    ev_name, ev_data = await sub_queue.get()
+                    if ev_name == "progress":
+                        yield (
+                            "event: progress\n"
+                            f"data: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
+                        )
+                    elif ev_name == "done":
+                        result = ev_data
+                        break
+            finally:
+                existing_inflight.unsubscribe(sub_queue)
+        else:
+            # Fast-path 2: Check versioned cache first so cached hits return immediately
+            # without flashing synthetic early stages.
+            cached = await run_in_threadpool(
+                explain_mod.get_cached_explanation,
+                settings.database_url,
+                source_type=body.source_type,
+                source_id=s_id,
+                source_version=s_ver,
+                target_type=body.target_type,
+                target_id=t_id,
+                target_version=t_ver,
+            )
+
+            if cached is not None:
+                cached["matched_skills"] = matched_skills
+                cached["missing_skills"] = missing_skills
+                result = cached
+            else:
+                # Stage 1 (15%): Deterministic skill overlap (<1ms) — returned immediately to UI
+                yield (
+                    "event: progress\n"
+                    f"data: {json.dumps({'stage': 'matching_skills', 'progress': 15, 'matched_skills': matched_skills, 'missing_skills': missing_skills}, ensure_ascii=False)}\n\n"
+                )
+
+                # Stage 2 (30%): Cache miss confirmed, starting background task
+                yield (
+                    "event: progress\n"
+                    f"data: {json.dumps({'stage': 'checking_cache', 'progress': 30})}\n\n"
+                )
+
+                inflight_job, reused = manager.get_or_start(
+                    key=dedup_key,
+                    client=client,
+                    settings=settings,
+                    safe_job=safe_job,
+                    safe_cv=safe_cv,
+                    match=body.match,
+                    matched_skills=matched_skills,
+                    missing_skills=missing_skills,
+                    source_type=body.source_type,
+                    source_id=s_id,
+                    source_version=s_ver,
+                    target_type=body.target_type,
+                    target_id=t_id,
+                    target_version=t_ver,
+                    viewer_role=body.viewer_role,
+                )
+                sub_queue = inflight_job.subscribe(resumed=reused)
+                try:
+                    while True:
+                        ev_name, ev_data = await sub_queue.get()
+                        if ev_name == "progress":
+                            yield (
+                                "event: progress\n"
+                                f"data: {json.dumps(ev_data, ensure_ascii=False)}\n\n"
+                            )
+                        elif ev_name == "done":
+                            result = ev_data
+                            break
+                finally:
+                    inflight_job.unsubscribe(sub_queue)
+
+        if result is None:
+            return
+
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        prompt_tokens = int(result.pop("prompt_tokens", 0) or 0)
-        completion_tokens = int(result.pop("completion_tokens", 0) or 0)
+        result.pop("prompt_tokens", None)
+        result.pop("completion_tokens", None)
         result["duration_ms"] = elapsed_ms
 
-        _log_usage(
-            request,
-            None,
-            feature_key="match_explanation",
-            source="api",
-            model_name=settings.ollama_model,
-            status="SUCCESS" if result.get("ready") else "ERROR",
-            cache_hit=bool(result.get("cache_hit")),
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            latency_ms=elapsed_ms,
-            error_code=None if result.get("ready") else result.get("fallback_reason"),
-            user_id=body.user_id,
-            entity_ref=f"{body.source_id or 'job'}:{body.target_id or 'cv'}",
-        )
-
-        # Stream summary words progressively, then claims, then final complete payload
-        summary = result.get("summary") or ""
-        if summary:
-            words = summary.split()
-            for i in range(0, len(words), 6):
-                chunk = " ".join(words[i : i + 6])
-                yield f"event: token\ndata: {json.dumps({'text': chunk + ' '}, ensure_ascii=False)}\n\n"
-                if not result.get("cache_hit"):
+        # Stage 5 (95%): Finalize & stream summary + claims.
+        # Skip synthetic finalizing/token streaming on cache hits so reopening an
+        # already-explained match renders immediately without flashing a progress bar.
+        if result.get("ready") and not result.get("cache_hit"):
+            yield (
+                "event: progress\n"
+                f"data: {json.dumps({'stage': 'finalizing', 'progress': 95})}\n\n"
+            )
+            summary = result.get("summary") or ""
+            if summary:
+                words = summary.split()
+                for i in range(0, len(words), 6):
+                    chunk = " ".join(words[i : i + 6])
+                    yield f"event: token\ndata: {json.dumps({'text': chunk + ' '}, ensure_ascii=False)}\n\n"
                     await asyncio.sleep(0.02)
-        for claim in result.get("claims") or []:
-            yield f"event: claim\ndata: {json.dumps(claim, ensure_ascii=False)}\n\n"
+            for claim in result.get("claims") or []:
+                yield f"event: claim\ndata: {json.dumps(claim, ensure_ascii=False)}\n\n"
+
         yield f"event: done\ndata: {json.dumps(result, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
@@ -583,56 +657,29 @@ async def recommend(
     feature_key = "best_matches" if body.direction == "cv2jd" else "recommended_freelancers"
     _enforce_feature_flag(request, feature_key, background_tasks, user_id=body.requester_user_id)
 
-    started = time.monotonic()
     candidates = None if body.candidates is None else [c.model_dump() for c in body.candidates]
-    try:
-        results = await run_in_threadpool(
-            recommend_mod.recommend,
-            body.query,
-            candidates,
-            body.direction,
-            body.top_k,
-            body.keyword_scores,
-            body.keyword_alpha,
-            settings,
-            pool_size=body.pool_size,
-            owner_id=body.owner_id,
-            visibilities=body.visibility,
-            requester_user_id=body.requester_user_id,
-            exclude_entity_ids=body.exclude_entity_ids,
-            job_id_for_proposal_filter=body.job_id,
-            require_kyc=body.require_kyc,
-            exclude_busy_freelancers=body.exclude_busy,
-            apply_cold_start_boost=body.apply_cold_start_boost,
-            llm_client=request.app.state.llm,
-            explain=body.explain,
-            explain_top_n=body.explain_top_n,
-        )
-        _log_usage(
-            request,
-            background_tasks,
-            feature_key=feature_key,
-            source="api",
-            model_name=settings.embed_model,
-            status="SUCCESS",
-            latency_ms=int((time.monotonic() - started) * 1000),
-            user_id=body.requester_user_id,
-            entity_ref=str(body.query.get("id") or body.job_id or ""),
-        )
-    except Exception as exc:
-        _log_usage(
-            request,
-            background_tasks,
-            feature_key=feature_key,
-            source="api",
-            model_name=settings.embed_model,
-            status="ERROR",
-            latency_ms=int((time.monotonic() - started) * 1000),
-            error_code=type(exc).__name__,
-            error_message=str(exc),
-            user_id=body.requester_user_id,
-        )
-        raise
+    results = await run_in_threadpool(
+        recommend_mod.recommend,
+        body.query,
+        candidates,
+        body.direction,
+        body.top_k,
+        body.keyword_scores,
+        body.keyword_alpha,
+        settings,
+        pool_size=body.pool_size,
+        owner_id=body.owner_id,
+        visibilities=body.visibility,
+        requester_user_id=body.requester_user_id,
+        exclude_entity_ids=body.exclude_entity_ids,
+        job_id_for_proposal_filter=body.job_id,
+        require_kyc=body.require_kyc,
+        exclude_busy_freelancers=body.exclude_busy,
+        apply_cold_start_boost=body.apply_cold_start_boost,
+        llm_client=request.app.state.llm,
+        explain=body.explain,
+        explain_top_n=body.explain_top_n,
+    )
     return schemas.RecommendResponse(direction=body.direction, results=results)
 
 
@@ -664,12 +711,14 @@ def _status_response(record: store_mod.JobRecord, settings: Settings) -> schemas
         updated_at=record.updated_at,
         finished_at=record.finished_at,
         duration_ms=record.duration_ms,
+        meta=getattr(record, "meta", None) or None,
     )
 
 
 @router.post("/internal/jobs", response_model=schemas.JobCreateResponse, status_code=202)
 async def create_processing_job(
     request: Request,
+    background_tasks: BackgroundTasks,
     document_type: str = Form(...),
     document_id: str = Form(...),
     version: int = Form(1),
@@ -677,16 +726,22 @@ async def create_processing_job(
     visibility: str | None = Form(default=None),
     title: str | None = Form(default=None),
     text: str | None = Form(default=None),
+    job_type: str = Form("index_doc"),
     file: UploadFile | None = File(default=None),
 ):
     """Nộp job xử lý nền: CV (file upload hoặc text đã trích) / JD (text).
 
     Idempotency (design §5.2): job đã có cho cùng (document_type, document_id,
-    version) được dùng lại — không tạo bản trùng.
+    version) hoặc đang PENDING/PROCESSING cho cùng entity được dùng lại — không tạo bản trùng.
     """
     settings: Settings = request.app.state.settings
     store: store_mod.SqliteProcessingStore = request.app.state.processing_store
     worker = request.app.state.processing_worker
+
+    normalized_job_type = (job_type or "index_doc").strip().lower()
+    if normalized_job_type == "parse_cv":
+        uid = int(owner_id) if (owner_id and owner_id.isdigit()) else None
+        _enforce_feature_flag(request, "parse_cv", background_tasks, user_id=uid)
 
     doc_type = (document_type or "").strip().lower()
     if doc_type not in store_mod.DOC_TYPES:
@@ -694,8 +749,9 @@ async def create_processing_job(
     doc_id = (document_id or "").strip()
     if not doc_id or len(doc_id) > 100:
         raise errors.bad_request("DOCUMENT_ID_INVALID", "`document_id` phải 1–100 ký tự")
-    if not (0 < version <= 1000):
-        raise errors.bad_request("VERSION_INVALID", "`version` phải trong khoảng 1–1000")
+    max_ver = 1_000_000 if normalized_job_type == "parse_cv" else 1000
+    if not (0 < version <= max_ver):
+        raise errors.bad_request("VERSION_INVALID", f"`version` phải trong khoảng 1–{max_ver}")
     if visibility is not None and visibility.strip().lower() not in store_mod.VISIBILITIES:
         raise errors.bad_request(
             "VISIBILITY_INVALID", "`visibility` phải là public | private | unlisted"
@@ -728,7 +784,7 @@ async def create_processing_job(
 
     existing = store.get_by_doc(doc_type, doc_id, version)
     try:
-        record, deduplicated = store.create(
+        create_kwargs: dict = dict(
             document_type=doc_type,
             document_id=doc_id,
             version=version,
@@ -739,6 +795,9 @@ async def create_processing_job(
             text=raw_text,
             title=title,
         )
+        if hasattr(store, "database_url"):
+            create_kwargs["job_type"] = normalized_job_type
+        record, deduplicated = store.create(**create_kwargs)
     except ValueError as exc:
         if source_ref:
             Path(source_ref).unlink(missing_ok=True)  # không để file mồ côi khi lỗi
@@ -846,10 +905,35 @@ def retry_processing_job(job_id: str, request: Request):
 
 
 @router.post("/internal/jobs/payload", response_model=schemas.JobCreateResponse, status_code=202)
-def enqueue_payload_job(body: schemas.PayloadJobRequest, request: Request):
+def enqueue_payload_job(
+    body: schemas.PayloadJobRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
     """Enqueue structured CV/JD payload directly into PostgreSQL queue (UC-44.02, UC-44.04, UC-51.04)."""
     store = request.app.state.processing_store
     worker = request.app.state.processing_worker
+    settings: Settings = request.app.state.settings
+
+    # Pre-flight checks for interactive user refresh: verify Admin kill switch & worker availability
+    if body.job_type == "refresh_match":
+        feature_key = (
+            "best_matches" if body.document_type == "cv" else "recommended_freelancers"
+        )
+        _enforce_feature_flag(request, feature_key, background_tasks)
+        if worker.is_paused():
+            raise errors.ApiError(
+                503,
+                "AI_WORKER_PAUSED",
+                "AI processing queue is currently paused by administrator.",
+            )
+        if settings.processing_worker_enabled and not worker.is_alive():
+            raise errors.ApiError(
+                503,
+                "AI_SERVICE_UNAVAILABLE",
+                "AI processing worker is not running.",
+            )
+
     raw_json = json.dumps(body.payload, ensure_ascii=False, default=str)
     create_kwargs = dict(
         document_type=body.document_type,
@@ -984,20 +1068,8 @@ async def admin_clear_cache(body: schemas.ClearCacheRequest, request: Request):
     return {"cleared": cleared}
 
 
-@router.get("/internal/admin/usage-summary", include_in_schema=False)
-async def admin_usage_summary(request: Request, days: int = 1):
-    usage = request.app.state.usage_logger
-    return await run_in_threadpool(usage.get_summary, days=days)
-
-
-@router.get("/internal/admin/error-logs", include_in_schema=False)
-async def admin_error_logs(request: Request, limit: int = 50, feature_key: str | None = None):
-    usage = request.app.state.usage_logger
-    items = await run_in_threadpool(usage.get_error_logs, limit=limit, feature_key=feature_key)
-    return {"logs": items}
-
-
 _BULK_REINDEX_LOCK = threading.Lock()
+_ACTIVE_BULK_BATCH_ID: str | None = None
 
 
 @router.get("/internal/admin/queue", include_in_schema=False)
@@ -1067,22 +1139,35 @@ async def admin_queue_cancel_pending(request: Request):
 @router.post("/internal/admin/reindex", status_code=202, include_in_schema=False)
 async def admin_bulk_reindex(body: schemas.BulkReindexRequest, request: Request):
     """BR-01 / BR-02: Enqueue bulk vector re-indexing jobs into ai.processing_jobs.
-    Blocks concurrent bulk re-index runs while a previous run still has PENDING/PROCESSING tasks.
+    Blocks concurrent bulk re-index runs while a previous run still has PENDING/PROCESSING tasks,
+    while allowing multi-chunk continuations that carry the same `batch_id` (batch_index > 0).
     Allows enqueuing while worker is paused (tasks stay PENDING until resumed)."""
     store = request.app.state.processing_store
     worker = request.app.state.processing_worker
 
     def _enqueue_batch():
+        global _ACTIVE_BULK_BATCH_ID
         with _BULK_REINDEX_LOCK:
-            if hasattr(store, "active_bulk_reindex_count") and store.active_bulk_reindex_count() > 0:
-                raise HTTPException(
-                    status_code=409,
-                    detail="BULK_REINDEX_ALREADY_RUNNING",
-                )
-            enqueued = 0
-            deduplicated = 0
-            job_ids: list[str] = []
+            active_count = (
+                store.active_bulk_reindex_count()
+                if hasattr(store, "active_bulk_reindex_count")
+                else 0
+            )
+            is_continuation = (
+                body.batch_index > 0
+                and body.batch_id is not None
+                and body.batch_id == _ACTIVE_BULK_BATCH_ID
+            )
+            if not is_continuation:
+                if active_count > 0:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="BULK_REINDEX_ALREADY_RUNNING",
+                    )
+                _ACTIVE_BULK_BATCH_ID = body.batch_id
+
             paused = worker.is_paused() if hasattr(worker, "is_paused") else False
+            items: list[dict] = []
             for doc in body.documents:
                 dumped = doc.model_dump()
                 doc_id = str(dumped.pop("id"))
@@ -1090,27 +1175,45 @@ async def admin_bulk_reindex(body: schemas.BulkReindexRequest, request: Request)
                 owner_id = dumped.pop("owner_id", None)
                 visibility = dumped.pop("visibility", "public")
                 raw_json = json.dumps(dumped, ensure_ascii=False, default=str)
-                create_kwargs = dict(
-                    document_type=doc_type,
-                    document_id=doc_id,
-                    version=body.version,
-                    owner_id=str(owner_id) if owner_id is not None else None,
-                    visibility=str(visibility) if visibility else "public",
-                    source_kind="payload",
-                    text=raw_json,
-                    title=str(dumped.get("title") or "")[:150] or None,
+                items.append(
+                    dict(
+                        document_type=doc_type,
+                        document_id=doc_id,
+                        version=body.version,
+                        owner_id=str(owner_id) if owner_id is not None else None,
+                        visibility=str(visibility) if visibility else "public",
+                        source_kind="payload",
+                        text=raw_json,
+                        title=str(dumped.get("title") or "")[:150] or None,
+                    )
                 )
-                try:
-                    rec, dedup = store.create(**create_kwargs, job_type="bulk_reindex")
-                except TypeError:
-                    rec, dedup = store.create(**create_kwargs)
+
+            if hasattr(store, "create_bulk"):
+                created = store.create_bulk(items, job_type="bulk_reindex")
+            else:
+                created = []
+                for create_kwargs in items:
+                    try:
+                        created.append(store.create(**create_kwargs, job_type="bulk_reindex"))
+                    except TypeError:
+                        created.append(store.create(**create_kwargs))
+
+            enqueued = 0
+            deduplicated = 0
+            job_ids: list[str] = []
+            has_pending = False
+            for rec, dedup in created:
                 job_ids.append(rec.id)
                 if dedup:
                     deduplicated += 1
                 else:
                     enqueued += 1
-                if rec.status == store_mod.PENDING and not paused:
-                    worker.submit(rec.id)
+                if rec.status == store_mod.PENDING:
+                    has_pending = True
+
+            if has_pending and not paused:
+                worker.submit("bulk_reindex")
+
             return {
                 "enqueued": enqueued,
                 "deduplicated": deduplicated,
@@ -1119,6 +1222,21 @@ async def admin_bulk_reindex(body: schemas.BulkReindexRequest, request: Request)
             }
 
     return await run_in_threadpool(_enqueue_batch)
+
+
+@router.post("/internal/admin/prune-orphans", include_in_schema=False)
+async def admin_prune_orphans(body: schemas.PruneOrphansRequest, request: Request):
+    """Remove stale vectors from ai.document_embeddings for closed/deleted jobs or banned users."""
+    settings: Settings = request.app.state.settings
+    pg_store = recommend_mod.get_pg_store(settings)
+    if pg_store is None:
+        return {"deleted": 0}
+    deleted = await run_in_threadpool(
+        pg_store.prune_orphans,
+        active_cv_ids=body.active_cv_ids,
+        active_jd_ids=body.active_jd_ids,
+    )
+    return {"deleted": deleted}
 
 
 @router.post("/internal/admin/debug-score", include_in_schema=False)

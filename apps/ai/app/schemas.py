@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -325,6 +325,7 @@ class JobStatusResponse(BaseModel):
     updated_at: float
     finished_at: float | None = None
     duration_ms: int | None = None
+    meta: dict[str, Any] | None = None
 
 
 class JobStatsResponse(BaseModel):
@@ -398,6 +399,15 @@ class BulkReindexRequest(BaseModel):
 
     documents: list[IndexDocument] = Field(min_length=1, max_length=500)
     version: int = Field(default=1, ge=1, le=1000000)
+    batch_id: str | None = Field(default=None, max_length=64)
+    batch_index: int = Field(default=0, ge=0)
+
+
+class PruneOrphansRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active_cv_ids: list[str] = Field(default_factory=list)
+    active_jd_ids: list[str] = Field(default_factory=list)
 
 
 class DebugScoreRequest(BaseModel):
