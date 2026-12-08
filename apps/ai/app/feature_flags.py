@@ -1,8 +1,7 @@
-"""AI Feature Flags / Kill Switch (UC-51.02) backed by `ai.feature_flags`.
+"""AI Feature Flags / Kill Switch (UC-51.01) backed by `ai.feature_flags`.
 
 - Cached in RAM with a short TTL (default 5s) so checking a flag adds ~0ms.
 - Immediate cache invalidation when an Admin toggles any feature.
-- Also provides `clear_ai_cache()` to flush `ai.match_explanations` / cached recommendations.
 """
 
 from __future__ import annotations
@@ -181,26 +180,6 @@ class FeatureFlagManager:
                 else row.get("updated_at")
             ),
         }
-
-    def clear_ai_cache(self, scope: str = "all") -> dict[str, int]:
-        """Clear cached AI explanations and/or recommendation cache rows (UC-51.02)."""
-        cleared = {"explanations": 0, "recommendations": 0}
-        if not self.database_url:
-            return cleared
-        with connect(self.database_url) as conn:
-            with conn.cursor() as cur:
-                if scope in ("all", "explanations"):
-                    cur.execute("DELETE FROM ai.match_explanations")
-                    cleared["explanations"] = cur.rowcount
-                if scope in ("all", "recommendations"):
-                    try:
-                        cur.execute('DELETE FROM public."Recommendation"')
-                        cleared["recommendations"] = cur.rowcount
-                    except Exception:
-                        conn.rollback()
-                        return cleared
-            conn.commit()
-        return cleared
 
 
 __all__ = ["DEFAULT_FLAGS", "FeatureFlagManager"]

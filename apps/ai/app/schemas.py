@@ -388,12 +388,6 @@ class FeatureFlagUpdateRequest(BaseModel):
     updated_by: int | None = None
 
 
-class ClearCacheRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    scope: Literal["all", "explanations", "recommendations"] = "all"
-
-
 class BulkReindexRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

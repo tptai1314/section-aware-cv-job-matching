@@ -1118,13 +1118,6 @@ async def admin_update_feature_flag(
     return {"flag": updated}
 
 
-@router.post("/internal/admin/cache/clear", include_in_schema=False)
-async def admin_clear_cache(body: schemas.ClearCacheRequest, request: Request):
-    flags = request.app.state.feature_flags
-    cleared = await run_in_threadpool(flags.clear_ai_cache, body.scope)
-    return {"cleared": cleared}
-
-
 _BULK_REINDEX_LOCK = threading.Lock()
 _ACTIVE_BULK_BATCH_ID: str | None = None
 
