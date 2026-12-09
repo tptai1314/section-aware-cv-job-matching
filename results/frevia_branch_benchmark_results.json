@@ -1,6 +1,6 @@
 {
   "git_branch": "Frevia",
-  "git_commit": "d6f033f",
+  "git_commit": "053c188",
   "dataset": "cnamuangtoun/resume-job-description-fit",
   "embed_model": "BAAI/bge-m3",
   "ranking_weights": {
@@ -16,13 +16,18 @@
     "role_domain": 0.25,
     "credentials": 0.05
   },
-  "counts": {
-    "test_pairs": 1759,
+  "protocol": "per-query judged-pool reranking (No Fit=0, Potential Fit=1, Good Fit=2; rel>=1 binary for P@k/MRR/MAP; 50 tie-breaking shuffles)",
+  "test_coverage": {
+    "total_pairs": 1759,
     "all_queries": 71,
     "positive_queries": 61,
-    "unique_cvs": 477
+    "unique_cvs": 477,
+    "pos_jd_with_skills": 54,
+    "pos_jd_with_experience": 1,
+    "cv_with_skills": 467,
+    "cv_with_experience": 21
   },
-  "setting_B_positive_61": {
+  "test_setting_B_positive_61": {
     "Random Ranking (Floor)": {
       "ndcg@5": 0.5249,
       "ndcg@10": 0.5695,
@@ -30,7 +35,7 @@
       "p@10": 0.4574,
       "mrr": 0.6895,
       "map": 0.5709,
-      "latency_ms": 0.0
+      "score_latency_ms": 0.0
     },
     "BM25 / TF-IDF (Lexical)": {
       "ndcg@5": 0.6436,
@@ -39,7 +44,16 @@
       "p@10": 0.5098,
       "mrr": 0.7647,
       "map": 0.6883,
-      "latency_ms": 3.48
+      "score_latency_ms": 7.81
+    },
+    "Skills Only (Direct/Alias, penalty=True)": {
+      "ndcg@5": 0.6457,
+      "ndcg@10": 0.6735,
+      "p@5": 0.5307,
+      "p@10": 0.4903,
+      "mrr": 0.7613,
+      "map": 0.6841,
+      "score_latency_ms": 6.94
     },
     "BGE-M3 Single-Vector (Flat)": {
       "ndcg@5": 0.6548,
@@ -48,46 +62,37 @@
       "p@10": 0.5262,
       "mrr": 0.7735,
       "map": 0.7171,
-      "latency_ms": 0.06
+      "score_latency_ms": 0.03
     },
-    "Frevia BGE-M3 Section-Aware (4-Section)": {
+    "BGE-M3 Section-Aware (S_semantic Only)": {
       "ndcg@5": 0.6654,
       "ndcg@10": 0.7005,
       "p@5": 0.5541,
       "p@10": 0.518,
       "mrr": 0.798,
       "map": 0.7381,
-      "latency_ms": 0.1
+      "score_latency_ms": 0.28
     },
-    "Frevia Production HybridRanker (No Taxonomy)": {
-      "ndcg@5": 0.6045,
-      "ndcg@10": 0.6424,
-      "p@5": 0.5377,
-      "p@10": 0.5057,
-      "mrr": 0.7462,
-      "map": 0.6442,
-      "latency_ms": 1.3
+    "Frevia Hybrid finalScore (Deployed, penalty=True)": {
+      "ndcg@5": 0.6901,
+      "ndcg@10": 0.7176,
+      "p@5": 0.5508,
+      "p@10": 0.5148,
+      "mrr": 0.8211,
+      "map": 0.74,
+      "score_latency_ms": 13.49
     },
-    "Frevia Section-Aware + BM25 (alpha=0.5)": {
-      "ndcg@5": 0.6549,
-      "ndcg@10": 0.6894,
-      "p@5": 0.5377,
-      "p@10": 0.5082,
-      "mrr": 0.7639,
-      "map": 0.7239,
-      "latency_ms": 3.58
-    },
-    "Frevia HybridRanker + BM25 (alpha=0.5)": {
-      "ndcg@5": 0.5981,
-      "ndcg@10": 0.6319,
-      "p@5": 0.5279,
-      "p@10": 0.4918,
-      "mrr": 0.7394,
-      "map": 0.6409,
-      "latency_ms": 1.33
+    "Frevia Hybrid finalScore (Ablation, penalty=False)": {
+      "ndcg@5": 0.6915,
+      "ndcg@10": 0.7178,
+      "p@5": 0.5541,
+      "p@10": 0.5148,
+      "mrr": 0.8211,
+      "map": 0.7409,
+      "score_latency_ms": 13.49
     }
   },
-  "setting_A_all_71": {
+  "test_setting_A_all_71": {
     "Random Ranking (Floor)": {
       "ndcg@5": 0.4509,
       "ndcg@10": 0.4893,
@@ -95,7 +100,7 @@
       "p@10": 0.393,
       "mrr": 0.5924,
       "map": 0.4905,
-      "latency_ms": 0.0
+      "score_latency_ms": 0.0
     },
     "BM25 / TF-IDF (Lexical)": {
       "ndcg@5": 0.5529,
@@ -104,7 +109,16 @@
       "p@10": 0.438,
       "mrr": 0.657,
       "map": 0.5913,
-      "latency_ms": 3.48
+      "score_latency_ms": 7.81
+    },
+    "Skills Only (Direct/Alias, penalty=True)": {
+      "ndcg@5": 0.5566,
+      "ndcg@10": 0.5792,
+      "p@5": 0.4565,
+      "p@10": 0.4204,
+      "mrr": 0.6563,
+      "map": 0.5886,
+      "score_latency_ms": 6.94
     },
     "BGE-M3 Single-Vector (Flat)": {
       "ndcg@5": 0.5626,
@@ -113,83 +127,162 @@
       "p@10": 0.4521,
       "mrr": 0.6646,
       "map": 0.6161,
-      "latency_ms": 0.06
+      "score_latency_ms": 0.03
     },
-    "Frevia BGE-M3 Section-Aware (4-Section)": {
+    "BGE-M3 Section-Aware (S_semantic Only)": {
       "ndcg@5": 0.5717,
       "ndcg@10": 0.6018,
       "p@5": 0.4761,
       "p@10": 0.4451,
       "mrr": 0.6856,
       "map": 0.6342,
-      "latency_ms": 0.1
+      "score_latency_ms": 0.28
     },
-    "Frevia Production HybridRanker (No Taxonomy)": {
-      "ndcg@5": 0.5194,
-      "ndcg@10": 0.552,
-      "p@5": 0.462,
-      "p@10": 0.4346,
-      "mrr": 0.6411,
-      "map": 0.5535,
-      "latency_ms": 1.3
+    "Frevia Hybrid finalScore (Deployed, penalty=True)": {
+      "ndcg@5": 0.5929,
+      "ndcg@10": 0.6165,
+      "p@5": 0.4732,
+      "p@10": 0.4423,
+      "mrr": 0.7055,
+      "map": 0.6358,
+      "score_latency_ms": 13.49
     },
-    "Frevia Section-Aware + BM25 (alpha=0.5)": {
-      "ndcg@5": 0.5627,
-      "ndcg@10": 0.5923,
-      "p@5": 0.462,
-      "p@10": 0.4366,
-      "mrr": 0.6563,
-      "map": 0.6219,
-      "latency_ms": 3.58
-    },
-    "Frevia HybridRanker + BM25 (alpha=0.5)": {
-      "ndcg@5": 0.5139,
-      "ndcg@10": 0.5429,
-      "p@5": 0.4535,
-      "p@10": 0.4225,
-      "mrr": 0.6353,
-      "map": 0.5506,
-      "latency_ms": 1.33
+    "Frevia Hybrid finalScore (Ablation, penalty=False)": {
+      "ndcg@5": 0.5941,
+      "ndcg@10": 0.6167,
+      "p@5": 0.4761,
+      "p@10": 0.4423,
+      "mrr": 0.7055,
+      "map": 0.6366,
+      "score_latency_ms": 13.49
     }
   },
-  "train_sensitivity_50q": {
-    "pairs": 1305,
-    "queries": 50,
+  "train_coverage": {
+    "total_pairs": 1305,
+    "all_queries": 50,
     "positive_queries": 45,
     "unique_cvs": 476,
-    "presets": {
-      "Frevia Deployed (0.40/0.30/0.25/0.05)": {
-        "ndcg@5": 0.7166,
-        "ndcg@10": 0.7139,
-        "p@5": 0.4978,
-        "p@10": 0.4156,
-        "mrr": 0.7981,
-        "map": 0.7248
-      },
-      "Equal (0.25/0.25/0.25/0.25)": {
-        "ndcg@5": 0.7152,
-        "ndcg@10": 0.7115,
-        "p@5": 0.4933,
-        "p@10": 0.4111,
-        "mrr": 0.8093,
-        "map": 0.7231
-      },
-      "Skills-Heavy (0.60/0.20/0.15/0.05)": {
-        "ndcg@5": 0.7162,
-        "ndcg@10": 0.7097,
-        "p@5": 0.4978,
-        "p@10": 0.4111,
-        "mrr": 0.8093,
-        "map": 0.7255
-      },
-      "Experience-Heavy (0.20/0.55/0.20/0.05)": {
-        "ndcg@5": 0.7149,
-        "ndcg@10": 0.7143,
-        "p@5": 0.4978,
-        "p@10": 0.4178,
-        "mrr": 0.7981,
-        "map": 0.7252
-      }
+    "pos_jd_with_skills": 42,
+    "pos_jd_with_experience": 0,
+    "cv_with_skills": 468,
+    "cv_with_experience": 26
+  },
+  "train_inner_4sec_sensitivity": {
+    "Frevia Deployed (0.40 / 0.30 / 0.25 / 0.05)": {
+      "ndcg@5": 0.7166,
+      "ndcg@10": 0.714,
+      "p@5": 0.4978,
+      "p@10": 0.4156,
+      "mrr": 0.7981,
+      "map": 0.7248
+    },
+    "Equal (0.25 / 0.25 / 0.25 / 0.25)": {
+      "ndcg@5": 0.7152,
+      "ndcg@10": 0.7115,
+      "p@5": 0.4933,
+      "p@10": 0.4111,
+      "mrr": 0.8093,
+      "map": 0.723
+    },
+    "Skills-Heavy (0.60 / 0.20 / 0.15 / 0.05)": {
+      "ndcg@5": 0.7162,
+      "ndcg@10": 0.7097,
+      "p@5": 0.4978,
+      "p@10": 0.4111,
+      "mrr": 0.8093,
+      "map": 0.7255
+    },
+    "Experience-Heavy (0.20 / 0.55 / 0.20 / 0.05)": {
+      "ndcg@5": 0.7149,
+      "ndcg@10": 0.7143,
+      "p@5": 0.4978,
+      "p@10": 0.4178,
+      "mrr": 0.7981,
+      "map": 0.7251
     }
+  },
+  "train_outer_finalscore_sensitivity_penalty_true": {
+    "Frevia Deployed (0.40 / 0.35 / 0.15 / 0.05 / 0.05)": {
+      "ndcg@5": 0.6903,
+      "ndcg@10": 0.7043,
+      "p@5": 0.48,
+      "p@10": 0.4254,
+      "mrr": 0.8037,
+      "map": 0.712
+    },
+    "Semantic-Heavy (0.60 / 0.25 / 0.10 / 0.025 / 0.025)": {
+      "ndcg@5": 0.6869,
+      "ndcg@10": 0.7043,
+      "p@5": 0.48,
+      "p@10": 0.4276,
+      "mrr": 0.8037,
+      "map": 0.7118
+    },
+    "Equal Active (0.30 / 0.30 / 0.30 / 0.05 / 0.05)": {
+      "ndcg@5": 0.69,
+      "ndcg@10": 0.7042,
+      "p@5": 0.48,
+      "p@10": 0.4254,
+      "mrr": 0.8037,
+      "map": 0.712
+    },
+    "Skills-Heavy (0.25 / 0.55 / 0.10 / 0.05 / 0.05)": {
+      "ndcg@5": 0.692,
+      "ndcg@10": 0.7044,
+      "p@5": 0.48,
+      "p@10": 0.4254,
+      "mrr": 0.8037,
+      "map": 0.7117
+    }
+  },
+  "train_outer_finalscore_sensitivity_penalty_false": {
+    "Frevia Deployed (0.40 / 0.35 / 0.15 / 0.05 / 0.05)": {
+      "ndcg@5": 0.6865,
+      "ndcg@10": 0.7026,
+      "p@5": 0.4756,
+      "p@10": 0.4244,
+      "mrr": 0.8037,
+      "map": 0.711
+    },
+    "Semantic-Heavy (0.60 / 0.25 / 0.10 / 0.025 / 0.025)": {
+      "ndcg@5": 0.6889,
+      "ndcg@10": 0.7064,
+      "p@5": 0.48,
+      "p@10": 0.4267,
+      "mrr": 0.8037,
+      "map": 0.7125
+    },
+    "Equal Active (0.30 / 0.30 / 0.30 / 0.05 / 0.05)": {
+      "ndcg@5": 0.689,
+      "ndcg@10": 0.7026,
+      "p@5": 0.48,
+      "p@10": 0.4244,
+      "mrr": 0.8037,
+      "map": 0.7113
+    },
+    "Skills-Heavy (0.25 / 0.55 / 0.10 / 0.05 / 0.05)": {
+      "ndcg@5": 0.6901,
+      "ndcg@10": 0.7033,
+      "p@5": 0.48,
+      "p@10": 0.4267,
+      "mrr": 0.8037,
+      "map": 0.7093
+    }
+  },
+  "train_ref_semantic_only": {
+    "ndcg@5": 0.7166,
+    "ndcg@10": 0.714,
+    "p@5": 0.4978,
+    "p@10": 0.4156,
+    "mrr": 0.7981,
+    "map": 0.7248
+  },
+  "train_ref_skills_only": {
+    "ndcg@5": 0.5817,
+    "ndcg@10": 0.616,
+    "p@5": 0.4531,
+    "p@10": 0.4106,
+    "mrr": 0.6713,
+    "map": 0.6079
   }
 }
