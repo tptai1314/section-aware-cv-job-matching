@@ -14,6 +14,7 @@ _MONTHS = {
 _DATE_FULL = re.compile(r"(?P<y>\d{4})\s*-\s*(?P<m>\d{1,2})\b")
 _DATE_IT = re.compile(r"\b(?P<y>\d{4})\s*[/-]\s*(?P<m>\d{1,2})\b")
 _DATE_VI_WORD = re.compile(r"\b(?P<m>\d{1,2})/\s*(?P<y>\d{4})\b")
+_DATE_VI_MONTH_SPACE = re.compile(r"\bthang\s*(?P<m>\d{1,2})\s*(?:[,/\-]|\s+nam)?\s*(?P<y>\d{4})\b")
 _DATE_EN_WORD = re.compile(r"\b(?P<m>[A-Za-z]{3,9})[\.,]?\s+(?P<y>\d{4})\b")
 _DATE_YEAR = re.compile(r"(?<![0-9/])(?:19|20)\d{2}\b")
 
@@ -22,7 +23,7 @@ def normalize_date(value: str | None) -> str | None:
     """Chuẩn hoá ngày về YYYY-MM hoặc YYYY; không suy diễn => None."""
     if not value:
         return None
-    s = value.strip().lower().replace("tháng", "thang").replace(".", "/")
+    s = value.strip().lower().replace("tháng", "thang").replace("năm", "nam").replace(".", "/")
     m = _DATE_FULL.search(s)
     if m and 1 <= int(m.group("m")) <= 12:
         return f"{m.group('y')}-{int(m.group('m')):02d}"
@@ -30,6 +31,9 @@ def normalize_date(value: str | None) -> str | None:
     if m and 1 <= int(m.group("m")) <= 12:
         return f"{m.group('y')}-{int(m.group('m')):02d}"
     m = _DATE_VI_WORD.search(s)
+    if m and 1 <= int(m.group("m")) <= 12:
+        return f"{m.group('y')}-{int(m.group('m')):02d}"
+    m = _DATE_VI_MONTH_SPACE.search(s)
     if m and 1 <= int(m.group("m")) <= 12:
         return f"{m.group('y')}-{int(m.group('m')):02d}"
     m = _DATE_EN_WORD.search(s)
@@ -66,7 +70,31 @@ def dedupe(items: list[dict], key_fn) -> list[dict]:
 
 
 def dedupe_skills(skills: list[dict]) -> list[dict]:
-    return dedupe(skills, lambda it: (it.get("name") or "").strip().lower() or None)
+    """Deduplicate skills by lowercased name, merging higher proficiency/confidence when duplicates collapse."""
+    by_key: dict[str, dict] = {}
+    result: list[dict] = []
+    for item in skills:
+        key = (item.get("name") or "").strip().lower() or None
+        if key is None:
+            result.append(item)
+            continue
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = item
+            result.append(item)
+            continue
+        # Merge richer metadata when two aliases canonicalize to the same skill
+        new_prof = item.get("proficiency_level")
+        cur_prof = existing.get("proficiency_level")
+        if new_prof is not None and (cur_prof is None or new_prof > cur_prof):
+            existing["proficiency_level"] = new_prof
+        new_conf = item.get("confidence")
+        cur_conf = existing.get("confidence")
+        if new_conf is not None and (cur_conf is None or new_conf > cur_conf):
+            existing["confidence"] = new_conf
+        if not existing.get("evidence") and item.get("evidence"):
+            existing["evidence"] = item["evidence"]
+    return result
 
 
 def dedupe_technologies(techs: list[str]) -> list[str]:

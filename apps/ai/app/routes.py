@@ -19,6 +19,7 @@ from . import explain as explain_mod
 from . import explain_tasks as explain_tasks_mod
 from . import llm as llm_mod
 from . import recommend as recommend_mod
+from . import skill_canonicalizer as skill_canon_mod
 from . import text as text_mod
 from .config import Settings
 from .processing import store as store_mod
@@ -54,11 +55,12 @@ def _user_cv_prompt(settings: Settings, text: str) -> str:
         f"Schema json cần trả về:\n{CV_SCHEMA_DOC}\n\n"
         "Quy tắc:\n"
         "- Đặt \"is_valid_cv\": false (và để trống các mảng) nếu văn bản KHÔNG phải là CV/hồ sơ năng lực cá nhân (ví dụ: hóa đơn, báo cáo, bài tập, đề thi, hợp đồng, sách, ảnh chụp màn hình...).\n"
-        "- Mỗi skill PHẢI có evidence là đoạn ngắn xuất hiện y hệt trong văn bản CV; không tìm thấy thì loại bỏ.\n"
-        "- Không tự chia nhỏ/ghép kỹ năng (ReactJS != React Native). Ngày tháng chỉ lấy khi CV ghi rõ.\n"
+        "- Mỗi skill PHẢI có `evidence` là đoạn trích NGUYÊN VĂN xuất hiện y hệt trong văn bản CV (tiếng Việt giữ nguyên tiếng Việt, không dịch `evidence`); không tìm thấy thì loại bỏ.\n"
+        "- Với trường `name` của mỗi skill: chuẩn hoá về tên kỹ năng tiếng Anh phổ biến trong ngành (ví dụ CV ghi \"Thiết kế đồ họa\" -> name=\"Graphic Design\", evidence=\"Thiết kế đồ họa\"; \"Kế toán thuế\" -> name=\"Tax Accounting & Vietnamese Tax Laws\"; \"Quản lý dự án\" -> name=\"Project Management\"). Giữ nguyên tên công cụ/phần mềm đặc thù (MISA, BRAVO, Figma, React, Node.js...).\n"
+        "- Không tự chia nhỏ/ghép kỹ năng (React != React Native, Java != JavaScript). Ngày tháng chỉ lấy khi CV ghi rõ.\n"
         f"{JSON_ONLY_NOTE}\n\n"
         f"{llm_mod.UNTRUSTED_NOTE}\n\n"
-        f"NỘI DUNG CV (tối đa {settings.max_llm_chars} ký t�? đã chuẩn hoá):\n---\n{text}\n---"
+        f"NỘI DUNG CV (tối đa {settings.max_llm_chars} ký tự đã chuẩn hoá):\n---\n{text}\n---"
     )
 
 
@@ -70,8 +72,8 @@ def _user_job_prompt(settings: Settings, title: str | None, text: str) -> str:
         "- min_years_experience là số nguyên; không có thì null. Budget chỉ lấy khi có số liệu cụ thể.\n"
         f"{JSON_ONLY_NOTE}\n\n"
         f"{llm_mod.UNTRUSTED_NOTE}\n\n"
-        f"Tiêu đ�?job (nếu có): {title or '(không rõ)'}\n"
-        f"NỘI DUNG JOB (tối đa {settings.max_llm_chars} ký t�?:\n---\n{text}\n---"
+        f"Tiêu đề job (nếu có): {title or '(không rõ)'}\n"
+        f"NỘI DUNG JOB (tối đa {settings.max_llm_chars} ký tự):\n---\n{text}\n---"
     )
 
 
@@ -171,6 +173,7 @@ def normalize_cv(data: dict, cv_full_text: str, settings: Settings, warnings: li
     dropped = normalize.check_evidence(skills, cv_full_text, settings.strict_evidence)
     if dropped and settings.strict_evidence:
         warnings.append(f"EVIDENCE_MISSING:{len(dropped)}")
+    skills = skill_canon_mod.canonicalize_skills(skills, settings=settings)
     skills = normalize.dedupe_skills(skills)
     skills = normalize.clamp(skills, schemas.LIMIT_SKILLS, warnings, "skills")
 

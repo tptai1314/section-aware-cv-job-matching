@@ -45,6 +45,11 @@ class Settings:
     skip_reembed: bool = True
     # UC-44.05: Giới hạn số lượt gọi LLM đồng thời cho AI Match Explanation.
     explain_max_concurrency: int = 2
+    # UC-07.07: Chuẩn hóa skill trích từ CV về bảng `public."Skill"` trong DB (Tier 2 BGE-M3).
+    # Mặc định False khi dựng Settings trực tiếp (tránh load model nặng trong unit test);
+    # load_settings() đặt True cho dev/prod.
+    skill_semantic_canonicalize: bool = False
+    skill_semantic_threshold: float = 0.82
     # Nhà cung cấp LLM: "ollama" (local) hoặc "gemini" (Google Gemini REST API).
     llm_provider: str = "ollama"
     gemini_api_key: str | None = None
@@ -184,6 +189,10 @@ def load_settings(env: dict | None = None) -> Settings:
         job_retry_base_delay_s=max(0.0, _env_float(env, "JOB_RETRY_BASE_DELAY_S", 1.0)),
         skip_reembed=_env_bool(env, "PROCESSING_SKIP_REEMBED", True),
         explain_max_concurrency=max(1, _env_int(env, "EXPLAIN_MAX_CONCURRENCY", 2)),
+        skill_semantic_canonicalize=_env_bool(env, "SKILL_SEMANTIC_CANONICALIZE", True),
+        skill_semantic_threshold=max(
+            0.5, min(0.99, _env_float(env, "SKILL_SEMANTIC_THRESHOLD", 0.82))
+        ),
         llm_provider=llm_provider,
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
