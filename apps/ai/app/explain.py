@@ -172,19 +172,67 @@ def _extract_skill_names(items: Any) -> list[str]:
     return out
 
 
+_EXPLAIN_SKILL_ALIASES: dict[str, str] = {
+    "node": "node.js",
+    "nodejs": "node.js",
+    "javascript": "js",
+    "typescript": "ts",
+    "reactjs": "react",
+    "react.js": "react",
+    "vuejs": "vue",
+    "vue.js": "vue",
+    "nextjs": "next.js",
+    "nestjs": "nest",
+    "postgresql": "postgres",
+    "golang": "go",
+    "angularjs": "angular",
+    "k8s": "kubernetes",
+    "py": "python",
+    "mongo": "mongodb",
+    "tailwind": "tailwind css",
+    "tailwindcss": "tailwind css",
+    "tailwind.css": "tailwind css",
+    "restful api": "rest api",
+    "restful": "rest api",
+    "ci cd": "ci/cd",
+    "cicd": "ci/cd",
+}
+
+
+def _norm_overlap_skill(name: str) -> str:
+    import unicodedata
+
+    key = " ".join(unicodedata.normalize("NFC", name).strip().lower().split())
+    return _EXPLAIN_SKILL_ALIASES.get(key, key)
+
+
+def _overlap_match(a: str, b: str) -> bool:
+    x, y = _norm_overlap_skill(a), _norm_overlap_skill(b)
+    if x == y:
+        return True
+    ax = {t for t in x.replace("-", " ").split() if t}
+    bx = {t for t in y.replace("-", " ").split() if t}
+    if ("java" in ax and "javascript" in bx) or ("javascript" in ax and "java" in bx):
+        return False
+    if ("c" in ax and ("c++" in bx or "c#" in bx)) or (("c++" in ax or "c#" in ax) and "c" in bx):
+        return False
+    if ("react" in ax and "native" in bx) or ("react" in bx and "native" in ax):
+        return False
+    return bool(ax and bx and (ax <= bx or bx <= ax))
+
+
 def compute_skill_overlap(job: Mapping[str, Any], cv: Mapping[str, Any]) -> tuple[list[str], list[str]]:
-    """Deterministic matched/missing skills computed in <1ms before LLM call."""
+    """Deterministic matched/missing skills aligned with `hybrid.py` alias normalization."""
     job_skills = _extract_skill_names(job.get("required_skills") or job.get("skills"))
     cv_skills = _extract_skill_names(cv.get("skills"))
     for proj in cv.get("projects") or ():
         if isinstance(proj, Mapping):
             cv_skills.extend(_extract_skill_names(proj.get("technologies")))
 
-    cv_lower = {s.lower() for s in cv_skills}
     matched: list[str] = []
     missing: list[str] = []
     for skill in job_skills:
-        if skill.lower() in cv_lower:
+        if any(_overlap_match(cv_sk, skill) for cv_sk in cv_skills):
             matched.append(skill)
         else:
             missing.append(skill)

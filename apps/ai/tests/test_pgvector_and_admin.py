@@ -174,3 +174,50 @@ def test_feature_flags_kill_switch_and_admin_endpoints(tmp_path):
         )
         assert r.status_code == 200
         assert r.json()["dismissed"] is True
+
+
+def test_skill_overlap_matches_aliases_and_guards_conflicts():
+    matched, missing = compute_skill_overlap(
+        {
+            "required_skills": [
+                {"name": "React"},
+                {"name": "Node.js"},
+                {"name": "JavaScript"},
+                {"name": "React Native"},
+            ]
+        },
+        {
+            "skills": [{"name": "Java"}],
+            "projects": [{"name": "Portal", "technologies": ["ReactJS", "NodeJS"]}],
+        },
+    )
+    assert matched == ["React", "Node.js"]
+    assert missing == ["JavaScript", "React Native"]
+
+
+def test_pgvector_search_jobs_enforces_expiry_slots_and_active_client(monkeypatch):
+    from app.pg_vector_store import PgVectorStore
+
+    captured = {}
+
+    def fake_run_search(self, sql, params):
+        captured["sql"] = sql
+        captured["params"] = params
+        return []
+
+    monkeypatch.setattr(PgVectorStore, "_run_search", fake_run_search)
+    store = PgVectorStore("postgresql://mock/db")
+    store._search_jobs(
+        vec_literal="[0.1,0.2]",
+        limit=20,
+        requester_user_id=7,
+        exclude_owner_id="7",
+        exclude_entity_ids=None,
+        apply_dismissals=True,
+    )
+    sql = captured["sql"]
+    assert 'JOIN public."User" c ON c.id = j."clientId"' in sql
+    assert 'c."isBanned" = FALSE' in sql
+    assert 'c."deletedAt" IS NULL' in sql
+    assert 'j."expiryDate" IS NULL OR j."expiryDate" > NOW()' in sql
+    assert 'j."positionsFilled" < j."positionsRequired"' in sql

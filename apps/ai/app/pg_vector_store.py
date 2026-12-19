@@ -334,6 +334,10 @@ class PgVectorStore:
             "e.embedding IS NOT NULL",
             "j.status = 'OPEN'",
             'j."deletedAt" IS NULL',
+            'c."isBanned" = FALSE',
+            'c."deletedAt" IS NULL',
+            '(j."expiryDate" IS NULL OR j."expiryDate" > NOW())',
+            'j."positionsFilled" < j."positionsRequired"',
         ]
         params: list[Any] = [vec_literal]
 
@@ -370,6 +374,7 @@ class PgVectorStore:
                    FALSE AS is_newcomer
             FROM ai.document_embeddings e
             JOIN public."Job" j ON j.id = e.entity_id
+            JOIN public."User" c ON c.id = j."clientId"
             WHERE {' AND '.join(clauses)}
             ORDER BY e.embedding <=> %s::vector ASC
             LIMIT %s
