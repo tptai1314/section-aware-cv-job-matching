@@ -279,37 +279,75 @@ def _looks_scanned(chars_per_page: list[int]) -> bool:
     return avg < 100 or sum(1 for c in chars_per_page if c == 0) > 0.6 * len(chars_per_page)
 
 
-def _ocr_pages(path: str, pages: int, settings: Settings, warnings: list[str]) -> str:
-    # 1. Ưu tiên RapidOCR kết hợp PyMuPDF pixmap (hoạt động độc lập, không cần tesseract/poppler cài ngoài)
+def _ocr_with_tesseract(path: str, pages: int, settings: Settings) -> str:
+    """Run Tesseract OCR (`vie+eng`) at 300 DPI. Prefers PyMuPDF rendering (no Poppler needed)."""
+    import io
+    import pytesseract
+    from PIL import Image
+
     try:
         import pymupdf
-        from rapidocr_onnxruntime import RapidOCR
 
         doc = pymupdf.open(path)
-        engine = RapidOCR()
-        parts = []
-        for idx in range(min(len(doc), pages)):
-            pix = doc[idx].get_pixmap(dpi=150)
-            ocr_res, _ = engine(pix.tobytes("png"))
-            page_text = "\n".join([line[1] for line in (ocr_res or []) if line and len(line) > 1])
-            parts.append(page_text)
-        doc.close()
-        res = "\f".join(parts)
-        if res.strip():
-            return res
+        parts: list[str] = []
+        try:
+            for idx in range(min(len(doc), pages)):
+                pix = doc[idx].get_pixmap(dpi=300)
+                with Image.open(io.BytesIO(pix.tobytes("png"))) as img:
+                    parts.append(pytesseract.image_to_string(img, lang=settings.ocr_langs))
+        finally:
+            doc.close()
+        return "\f".join(parts)
     except Exception:
-        pass
-
-    # 2. Fallback sang pytesseract + pdf2image nếu có
-    try:
-        import pytesseract
         from pdf2image import convert_from_path
+
         images = convert_from_path(path, dpi=300, first_page=1, last_page=pages)
         parts = [pytesseract.image_to_string(img, lang=settings.ocr_langs) for img in images]
         return "\f".join(parts)
-    except Exception:
-        warnings.append("OCR_LOW_QUALITY")
-        return ""
+
+
+def _ocr_with_rapidocr(path: str, pages: int) -> str:
+    """Fallback standalone ONNX OCR (no external Tesseract binary required)."""
+    import pymupdf
+    from rapidocr_onnxruntime import RapidOCR
+
+    doc = pymupdf.open(path)
+    engine = RapidOCR()
+    parts: list[str] = []
+    try:
+        for idx in range(min(len(doc), pages)):
+            pix = doc[idx].get_pixmap(dpi=200)
+            ocr_res, _ = engine(pix.tobytes("png"))
+            page_text = "\n".join([line[1] for line in (ocr_res or []) if line and len(line) > 1])
+            parts.append(page_text)
+    finally:
+        doc.close()
+    return "\f".join(parts)
+
+
+def _ocr_pages(path: str, pages: int, settings: Settings, warnings: list[str]) -> str:
+    # Prefer Tesseract when Vietnamese OCR is configured (`vie+eng`) to preserve diacritics;
+    # fall back to RapidOCR when Tesseract is unavailable on the host.
+    prefer_tesseract = "vie" in (settings.ocr_langs or "").lower()
+    runners = (
+        (_ocr_with_tesseract, _ocr_with_rapidocr)
+        if prefer_tesseract
+        else (_ocr_with_rapidocr, _ocr_with_tesseract)
+    )
+    for runner in runners:
+        try:
+            res = (
+                runner(path, pages, settings)
+                if runner is _ocr_with_tesseract
+                else runner(path, pages)
+            )
+            if res and res.strip():
+                return res
+        except Exception:
+            continue
+
+    warnings.append("OCR_LOW_QUALITY")
+    return ""
 
 
 def _convert_doc(path: str, warnings: list[str]) -> str:

@@ -175,3 +175,94 @@ def test_normalize_date_vietnamese_without_slash():
     assert norm_mod.normalize_date("Tháng 5 2023") == "2023-05"
     assert norm_mod.normalize_date("Tháng 12, 2024") == "2024-12"
     assert norm_mod.normalize_date("Tháng 3 năm 2022") == "2022-03"
+
+
+def test_normalize_cv_english_and_bilingual_end_to_end(monkeypatch):
+    canon_mod.reset_cache()
+    monkeypatch.setattr(canon_mod, "connect", _mock_db_connect(SAMPLE_DB_SKILLS))
+
+    # Bilingual EN + VI CV
+    cv_text = (
+        "SUMMARY: Fullstack Engineer & Graphic Designer.\n"
+        "SKILLS: Thành thạo Thiết kế đồ họa, ReactJS, Node.js.\n"
+        "EXPERIENCE: Senior Developer tại TechCorp (T5/2023 - Hiện nay), Frontend Dev (03-2022 - 04-2023)."
+    )
+    data = {
+        "is_valid_cv": True,
+        "skills": [
+            {"name": "Graphic Design", "proficiency_level": 8, "confidence": 0.9, "evidence": "Thành thạo Thiết kế đồ họa."},
+            {"name": "ReactJS", "proficiency_level": 9, "confidence": 0.95, "evidence": "ReactJS - Node.js"},
+            {"name": "Node.js", "proficiency_level": 8, "confidence": 0.85, "evidence": None},
+            {"name": "Hallucinated Skill", "proficiency_level": 7, "confidence": 0.9, "evidence": None},
+        ],
+        "experience": [
+            {
+                "title": "Senior Developer",
+                "company": "TechCorp",
+                "start_date": "T5/2023",
+                "end_date": "Hiện nay",
+                "description": "Xây dựng ứng dụng web",
+            },
+            {
+                "title": "Frontend Dev",
+                "company": "StudioX",
+                "start_date": "03-2022",
+                "end_date": "04-2023",
+                "description": "Built React SPA",
+            },
+        ],
+        "education": [],
+        "projects": [],
+        "summary": "Fullstack Engineer & Graphic Designer.",
+    }
+    warnings = []
+    out = routes_mod.normalize_cv(
+        data,
+        cv_text,
+        _make_settings(database_url="postgresql://mock/db", strict_evidence=True),
+        warnings,
+    )
+    names = [s["name"] for s in out["skills"]]
+    assert names == ["Graphic Design", "React", "Node.js"]
+    assert "Hallucinated Skill" not in names
+    assert out["experience"][0]["start_date"] == "2023-05"
+    assert out["experience"][0]["is_current"] is True
+    assert out["experience"][0]["end_date"] is None
+    assert out["experience"][1]["start_date"] == "2022-03"
+    assert out["experience"][1]["end_date"] == "2023-04"
+    canon_mod.reset_cache()
+
+
+def test_ocr_prefers_tesseract_for_vietnamese_and_falls_back_to_rapidocr(monkeypatch):
+    from app import text as text_mod
+
+    order = []
+
+    def fake_tesseract(path, pages, settings):
+        order.append("tesseract")
+        return "Kỹ năng: Thiết kế đồ họa"
+
+    def fake_rapidocr(path, pages):
+        order.append("rapidocr")
+        return "Ky nang: Thiet ke do hoa"
+
+    monkeypatch.setattr(text_mod, "_ocr_with_tesseract", fake_tesseract)
+    monkeypatch.setattr(text_mod, "_ocr_with_rapidocr", fake_rapidocr)
+
+    warnings = []
+    out = text_mod._ocr_pages("dummy.pdf", 1, _make_settings(ocr_langs="vie+eng"), warnings)
+    assert out == "Kỹ năng: Thiết kế đồ họa"
+    assert order == ["tesseract"]
+
+    # When Tesseract fails on a host without binary, falls back cleanly to RapidOCR
+    order.clear()
+
+    def failing_tesseract(path, pages, settings):
+        order.append("tesseract")
+        raise RuntimeError("tesseract not found")
+
+    monkeypatch.setattr(text_mod, "_ocr_with_tesseract", failing_tesseract)
+    out2 = text_mod._ocr_pages("dummy.pdf", 1, _make_settings(ocr_langs="vie+eng"), warnings)
+    assert out2 == "Ky nang: Thiet ke do hoa"
+    assert order == ["tesseract", "rapidocr"]
+
