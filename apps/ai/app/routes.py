@@ -439,6 +439,8 @@ async def explain(
         target_version=t_ver,
     )
     if cached is not None:
+        cached.pop("prompt_tokens", None)
+        cached.pop("completion_tokens", None)
         cached["matched_skills"] = matched_skills
         cached["missing_skills"] = missing_skills
         cached["duration_ms"] = int((time.monotonic() - started) * 1000)

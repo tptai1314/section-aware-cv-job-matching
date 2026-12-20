@@ -12,9 +12,30 @@ _embedder = None
 
 class Embedder:
     def __init__(self, model_id: str, device: str):
+        import os
         from sentence_transformers import SentenceTransformer
 
-        self.model = SentenceTransformer(model_id, device=device, trust_remote_code=True)
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        resolved_path = model_id
+        try:
+            from huggingface_hub import snapshot_download
+
+            # Resolve local cached snapshot directory first so transformers>=4.57
+            # treats it as `_is_local=True` and never hits HuggingFace API with
+            # a stale/expired OAuth token during tokenizer init.
+            try:
+                resolved_path = snapshot_download(model_id, local_files_only=True)
+            except Exception:
+                resolved_path = snapshot_download(model_id, token=False)
+        except Exception:
+            resolved_path = model_id
+
+        self.model = SentenceTransformer(
+            resolved_path,
+            device=device,
+            trust_remote_code=True,
+            local_files_only=os.path.isdir(resolved_path),
+        )
         self.model.max_seq_length = 512
         self.model_id = model_id
         self.dim = self.model.get_sentence_embedding_dimension()

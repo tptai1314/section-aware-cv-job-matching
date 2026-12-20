@@ -53,11 +53,32 @@ class OllamaClient:
             if self._provider == "gemini"
             else settings.ollama_timeout_s
         )
-        self._client = httpx.Client(
-            base_url=base_url,
-            timeout=client_timeout,
-            follow_redirects=True,
+        self._base_url = base_url
+        self._client_timeout = client_timeout
+        self._client = self._make_client()
+
+    def _make_client(self) -> httpx.Client:
+        # Short keepalive_expiry prevents reusing half-closed idle TCP sockets after long idle periods.
+        limits = httpx.Limits(
+            max_connections=20,
+            max_keepalive_connections=5,
+            keepalive_expiry=25.0,
         )
+        transport = httpx.HTTPTransport(retries=2)
+        return httpx.Client(
+            base_url=self._base_url,
+            timeout=self._client_timeout,
+            follow_redirects=True,
+            limits=limits,
+            transport=transport,
+        )
+
+    def _reset_client(self) -> None:
+        try:
+            self._client.close()
+        except Exception:
+            pass
+        self._client = self._make_client()
 
     def close(self) -> None:
         self._client.close()
@@ -169,6 +190,7 @@ class OllamaClient:
                 raise last_exc
             except httpx.TransportError as exc:
                 logger.error("Gemini transport error (model=%s): %s", model, exc)
+                self._reset_client()
                 last_exc = errors.llm_unavailable()
                 if has_next:
                     continue
@@ -234,6 +256,7 @@ class OllamaClient:
             "stream": False,
             "think": False,
             "format": "json",
+            "keep_alive": -1,
             "options": {**SCHEDULER, "num_ctx": num_ctx},
             "messages": [
                 {"role": "system", "content": system},
@@ -241,13 +264,23 @@ class OllamaClient:
             ],
         }
         started = time.monotonic()
-        try:
-            r = self._client.post("/api/chat", json=payload)
-        except httpx.TimeoutException:
-            raise errors.llm_timeout()
-        except httpx.TransportError as exc:
-            raise errors.llm_unavailable() from exc
-        if r.status_code != 200:
+        r = None
+        for transport_attempt in range(2):
+            try:
+                r = self._client.post("/api/chat", json=payload)
+                break
+            except httpx.TimeoutException:
+                raise errors.llm_timeout()
+            except httpx.TransportError as exc:
+                if transport_attempt == 0:
+                    logger.warning(
+                        "Ollama stale socket/transport error (%s); resetting HTTP client and retrying once",
+                        exc,
+                    )
+                    self._reset_client()
+                    continue
+                raise errors.llm_unavailable() from exc
+        if r is None or r.status_code != 200:
             raise errors.llm_unavailable()
         try:
             body = r.json()

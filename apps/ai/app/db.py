@@ -38,7 +38,17 @@ def get_pool(database_url: str):
                 conninfo=database_url,
                 min_size=1,
                 max_size=10,
-                kwargs={"prepare_threshold": None, "row_factory": dict_row},
+                max_idle=300.0,
+                max_lifetime=1800.0,
+                check=ConnectionPool.check_connection,
+                kwargs={
+                    "prepare_threshold": None,
+                    "row_factory": dict_row,
+                    "keepalives": 1,
+                    "keepalives_idle": 30,
+                    "keepalives_interval": 10,
+                    "keepalives_count": 5,
+                },
                 open=True,
             )
             _POOLS[database_url] = pool

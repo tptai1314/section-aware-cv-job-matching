@@ -2,6 +2,19 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
+# On Windows, psycopg_binary's bundled OpenSSL DLL collides with pyarrow's DLL
+# (triggering access violation 0xC0000005) if psycopg is imported before
+# sentence_transformers/pyarrow. Pre-import sentence_transformers FIRST here.
+if sys.platform == "win32":
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    try:
+        import sentence_transformers  # noqa: F401
+    except Exception:
+        pass
+
 import logging
 import threading
 from contextlib import asynccontextmanager
@@ -36,24 +49,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if settings.processing_worker_enabled:
+            # Load embedder (and pyarrow/sentence_transformers DLLs) on the MAIN thread
+            # before starting worker threads — importing pyarrow from a non-main thread
+            # triggers a Windows native access violation (0xC0000005).
+            try:
+                from .embeddings import get_embedder
+
+                get_embedder(settings.embed_model, settings.embed_device)
+                logging.getLogger("app.main").info(
+                    "warmed up embedding model %s", settings.embed_model
+                )
+            except Exception as exc:
+                logging.getLogger("app.main").warning(
+                    "embedder warmup skipped (%s: %s)", type(exc).__name__, exc
+                )
             processing_worker.start()
+            if settings.database_url:
+                from .recommend import get_pg_store
 
-            def _warmup_embedder() -> None:
-                try:
-                    from .embeddings import get_embedder
-
-                    get_embedder(settings.embed_model, settings.embed_device)
-                    logging.getLogger("app.main").info(
-                        "warmed up embedding model %s", settings.embed_model
-                    )
-                except Exception as exc:
-                    logging.getLogger("app.main").warning(
-                        "embedder warmup skipped (%s: %s)", type(exc).__name__, exc
-                    )
-
-            threading.Thread(
-                target=_warmup_embedder, name="embedder-warmup", daemon=True
-            ).start()
+                pg_store = get_pg_store(settings)
+                if pg_store is not None:
+                    threading.Thread(
+                        target=pg_store.preload_section_cache,
+                        name="pgvector-section-preload",
+                        daemon=True,
+                    ).start()
         try:
             yield
         finally:

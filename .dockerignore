@@ -1,0 +1,27 @@
+# Keep Docker build context lean
+.git/
+.github/
+.venv/
+venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets & runtime artifacts
+.env
+.env.*
+apps/ai/.env
+apps/ai/.env.*
+!apps/ai/.env.example
+data/
+apps/ai/data/
+results/
+tests/
+apps/ai/tests/
+scripts/
+*.log
+*.db
+*.db-*
+.DS_Store

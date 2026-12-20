@@ -8,8 +8,10 @@ and `ai.match_dismissals`.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -30,9 +32,119 @@ class CandidateHit:
 
 
 class PgVectorStore:
+    _SECTION_CACHE_MAX = 2000
+
     def __init__(self, database_url: str, embed_dim: int = 1024) -> None:
         self.database_url = database_url
         self.embed_dim = embed_dim
+        self._section_cache_lock = threading.Lock()
+        # (doc_type, doc_id) -> (content_hash, section_embeddings)
+        self._section_cache: dict[tuple[str, str], tuple[str | None, dict[str, list[float]]]] = {}
+
+    def _cache_put_sections(
+        self,
+        doc_type: str,
+        doc_id: str,
+        content_hash: str | None,
+        sections: dict[str, list[float]],
+    ) -> None:
+        if not content_hash:
+            return
+        with self._section_cache_lock:
+            if len(self._section_cache) >= self._SECTION_CACHE_MAX:
+                self._section_cache.clear()
+            self._section_cache[(doc_type, doc_id)] = (content_hash, sections)
+
+    def _cache_evict(self, pairs: Iterable[tuple[str, str]]) -> None:
+        with self._section_cache_lock:
+            for key in pairs:
+                self._section_cache.pop(key, None)
+
+    def _fetch_one_section_chunk(
+        self, doc_type: str, chunk: list[str]
+    ) -> dict[str, dict[str, list[float]]]:
+        rows = None
+        for attempt in range(2):
+            try:
+                with connect(self.database_url) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT doc_id, content_hash, section_embeddings "
+                            "FROM ai.document_embeddings "
+                            "WHERE doc_type = %s AND doc_id = ANY(%s)",
+                            (doc_type, chunk),
+                        )
+                        rows = cur.fetchall()
+                break
+            except Exception as exc:
+                if attempt == 0:
+                    logger.warning(
+                        "retrying section_embeddings chunk fetch (%s: %s)",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    continue
+                logger.warning(
+                    "section_embeddings chunk fetch failed (%s: %s) — using full-doc semantic fallback",
+                    type(exc).__name__,
+                    exc,
+                )
+                rows = []
+        out: dict[str, dict[str, list[float]]] = {}
+        for row in rows or ():
+            did = str(row["doc_id"])
+            raw_sec = row.get("section_embeddings") or {}
+            if isinstance(raw_sec, str):
+                raw_sec = json.loads(raw_sec)
+            sec_dict = dict(raw_sec) if isinstance(raw_sec, dict) else {}
+            out[did] = sec_dict
+            self._cache_put_sections(doc_type, did, row.get("content_hash"), sec_dict)
+        return out
+
+    def _fetch_sections_chunked(
+        self, doc_type: str, doc_ids: list[str], chunk_size: int = 10
+    ) -> dict[str, dict[str, list[float]]]:
+        """Fetch heavy JSONB `section_embeddings` in parallel small chunks to avoid WAN TLS EOF timeouts."""
+        if not doc_ids:
+            return {}
+        chunks = [doc_ids[i : i + chunk_size] for i in range(0, len(doc_ids), chunk_size)]
+        if len(chunks) == 1:
+            return self._fetch_one_section_chunk(doc_type, chunks[0])
+        fetched: dict[str, dict[str, list[float]]] = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            for part in pool.map(lambda c: self._fetch_one_section_chunk(doc_type, c), chunks):
+                fetched.update(part)
+        return fetched
+
+    def preload_section_cache(self) -> int:
+        """Warm the in-memory `section_embeddings` cache in background after server boot."""
+        loaded = 0
+        try:
+            with connect(self.database_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT doc_type, doc_id, content_hash "
+                        "FROM ai.document_embeddings "
+                        "WHERE status = 'READY' AND embedding IS NOT NULL "
+                        "LIMIT %s",
+                        (self._SECTION_CACHE_MAX,),
+                    )
+                    rows = cur.fetchall()
+            missing: dict[str, list[str]] = {}
+            for row in rows:
+                dt = str(row["doc_type"])
+                did = str(row["doc_id"])
+                chash = row.get("content_hash")
+                with self._section_cache_lock:
+                    entry = self._section_cache.get((dt, did))
+                if entry is None or (chash and entry[0] != chash):
+                    missing.setdefault(dt, []).append(did)
+            for dt, doc_ids in missing.items():
+                loaded += len(self._fetch_sections_chunked(dt, doc_ids, chunk_size=10))
+            logger.info("preloaded %d pgvector section_embeddings into memory cache", loaded)
+        except Exception as exc:
+            logger.warning("section_embeddings preload skipped (%s: %s)", type(exc).__name__, exc)
+        return loaded
 
     def upsert_document(
         self,
@@ -112,6 +224,9 @@ class PgVectorStore:
                 )
                 row = cur.fetchone()
             conn.commit()
+        if row is not None:
+            sec_map = {k: [float(x) for x in v] for k, v in (section_embeddings or {}).items()}
+            self._cache_put_sections(doc_type, doc_id, digest, sec_map)
         return row is not None
 
     def delete_documents(self, docs: Iterable[tuple[str, str]]) -> int:
@@ -128,6 +243,7 @@ class PgVectorStore:
                     )
                     deleted += cur.rowcount
             conn.commit()
+        self._cache_evict(pairs)
         return deleted
 
     def prune_orphans(
@@ -160,6 +276,8 @@ class PgVectorStore:
                     cur.execute("DELETE FROM ai.document_embeddings WHERE doc_type = 'jd'")
                 deleted += cur.rowcount
             conn.commit()
+        with self._section_cache_lock:
+            self._section_cache.clear()
         return deleted
 
     def get_document(self, doc_type: str, doc_id: str) -> dict[str, Any] | None:
@@ -366,10 +484,11 @@ class PgVectorStore:
 
         params.extend([vec_literal, limit])
         sql = f"""
-            SELECT e.doc_id,
+            SELECT e.doc_type,
+                   e.doc_id,
                    e.entity_id,
+                   e.content_hash,
                    e.payload,
-                   e.section_embeddings,
                    GREATEST(0.0, LEAST(1.0, 1.0 - (e.embedding <=> %s::vector))) AS semantic,
                    FALSE AS is_newcomer
             FROM ai.document_embeddings e
@@ -435,10 +554,11 @@ class PgVectorStore:
 
         params.extend([vec_literal, limit])
         sql = f"""
-            SELECT e.doc_id,
+            SELECT e.doc_type,
+                   e.doc_id,
                    e.entity_id,
+                   e.content_hash,
                    e.payload,
-                   e.section_embeddings,
                    GREATEST(0.0, LEAST(1.0, 1.0 - (e.embedding <=> %s::vector))) AS semantic,
                    FALSE AS is_newcomer
             FROM ai.document_embeddings e
@@ -486,10 +606,11 @@ class PgVectorStore:
 
         params.extend([vec_literal, limit])
         sql = f"""
-            SELECT e.doc_id,
+            SELECT e.doc_type,
+                   e.doc_id,
                    e.entity_id,
+                   e.content_hash,
                    e.payload,
-                   e.section_embeddings,
                    GREATEST(0.0, LEAST(1.0, 1.0 - (e.embedding <=> %s::vector))) AS semantic,
                    FALSE AS is_newcomer
             FROM ai.document_embeddings e
@@ -504,14 +625,40 @@ class PgVectorStore:
             with conn.cursor() as cur:
                 cur.execute(sql, tuple(params))
                 rows = cur.fetchall()
+
+        missing_by_type: dict[str, list[str]] = {}
+        cached_sections: dict[tuple[str, str], dict[str, list[float]]] = {}
+        for row in rows:
+            if "section_embeddings" in row:
+                continue
+            dt = str(row.get("doc_type") or "")
+            did = str(row["doc_id"])
+            chash = row.get("content_hash")
+            with self._section_cache_lock:
+                entry = self._section_cache.get((dt, did))
+            if entry is not None and chash and entry[0] == chash:
+                cached_sections[(dt, did)] = entry[1]
+            elif dt:
+                missing_by_type.setdefault(dt, []).append(did)
+
+        for dt, doc_ids in missing_by_type.items():
+            fetched = self._fetch_sections_chunked(dt, doc_ids)
+            for did, sec_dict in fetched.items():
+                cached_sections[(dt, did)] = sec_dict
+
         hits: list[CandidateHit] = []
         for row in rows:
             payload = row.get("payload") or {}
             if isinstance(payload, str):
                 payload = json.loads(payload)
-            sections = row.get("section_embeddings") or {}
-            if isinstance(sections, str):
-                sections = json.loads(sections)
+            if "section_embeddings" in row:
+                sections = row.get("section_embeddings") or {}
+                if isinstance(sections, str):
+                    sections = json.loads(sections)
+            else:
+                dt = str(row.get("doc_type") or "")
+                did = str(row["doc_id"])
+                sections = cached_sections.get((dt, did), {})
             hits.append(
                 CandidateHit(
                     doc_id=str(row["doc_id"]),

@@ -18,7 +18,7 @@ class Settings:
     embed_model: str
     embed_device: str
     log_level: str
-    port: int = 8003
+    port: int = 8002
     embed_dim: int = 1024
     database_url: str | None = None
     feature_flag_cache_ttl_s: float = 5.0
@@ -161,7 +161,7 @@ def load_settings(env: dict | None = None) -> Settings:
         embed_model=env.get("EMBED_MODEL", "BAAI/bge-m3").strip() or "BAAI/bge-m3",
         embed_device=env.get("EMBED_DEVICE", "cpu").strip() or "cpu",
         log_level=env.get("LOG_LEVEL", "INFO").strip() or "INFO",
-        port=_env_int(env, "PORT", 8003),
+        port=_env_int(env, "PORT", 8002),
         embed_dim=max(1, _env_int(env, "EMBED_DIM", 1024)),
         database_url=(
             env.get("DATABASE_URL", "").strip()

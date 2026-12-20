@@ -1,52 +1,45 @@
-# frevia-ai — Dịch vụ AI nội bộ (FastAPI)
-#
-# Đọc file CV (PDF/DOCX, hỗ trợ OCR tiếng Việt/Anh), trích xuất thông tin có cấu trúc
-# bằng LLM (Google Gemini API làm mặc định chính hoặc tùy chọn Ollama qwen3:4b),
-# sinh embedding đa ngôn ngữ bằng BAAI/bge-m3 (1,024 chiều) lưu trên PostgreSQL pgvector.
-#
-# Cách chạy local:
-#     pip install -r apps/ai/requirements.txt
-#     copy apps/ai/.env.example apps/ai/.env -> cấu hình DATABASE_URL và LLM_PROVIDER
-#     uvicorn app.main:app --app-dir apps/ai --port 8003
-#
-# Endpoint chính:
-#     GET  /healthz
-#     GET  /readyz
-#     POST /api/v1/ai/analyze-cv        (multipart, field `file`) — contract chuẩn của NestJS
-#     POST /internal/extract-cv         (alias của analyze-cv)
-#     POST /internal/extract-job        (JSON {title?, text})
-#     POST /internal/embeddings         (JSON {texts})
-#     POST /internal/index              (upsert vector vào PostgreSQL pgvector `ai.document_embeddings`)
-#     POST /internal/index/delete       (xoá vector trong PostgreSQL pgvector)
-#     POST /internal/recommend          (2-stage pgvector HNSW + Hybrid Reranking, hoặc stateless)
-#     POST /internal/explain            (giải thích độ khớp có trích dẫn nguyên văn)
-#     POST /internal/jobs               (hàng đợi bất đồng bộ PostgreSQL `ai.processing_jobs`)
-#     GET  /internal/jobs/{job_id}      (status/step/progress)
-#     DELETE /internal/jobs/{job_id}    (hủy job PENDING)
-#     POST /internal/jobs/{job_id}/retry (retry job FAILED)
-#
-# Build context = repo root (vì copy thêm `src/` package cvjd + `configs/`).
+# frevia-ai — Dịch vụ AI Matching & CV Parsing (FastAPI, Port 8002)
+# Build context = repo root (copy cả `src/` package cvjd + `configs/`).
 
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgomp1 \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONIOENCODING=utf-8 \
+    HF_HUB_DISABLE_XET=1 \
+    HF_HOME=/root/.cache/huggingface \
     PYTHONPATH=/app/src \
-    PORT=8003 \
+    PORT=8002 \
     EMBED_MODEL=BAAI/bge-m3 \
-    EMBED_DIM=1024
+    EMBED_DIM=1024 \
+    EMBED_DEVICE=cpu
 
 WORKDIR /app
 
-COPY apps/ai/requirements.txt requirements.txt
-RUN pip install --upgrade pip && pip install -r requirements.txt
+# 1) Install CPU-only PyTorch first (avoids ~2.5GB CUDA wheels)
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch
 
-COPY apps/ai/app app
-COPY src src
-COPY configs configs
+# 2) Install Python runtime requirements
+COPY apps/ai/requirements.txt ./requirements.txt
+RUN pip install -r requirements.txt
 
-EXPOSE 8003
+# 3) Copy application source, shared cvjd package, and configs
+COPY apps/ai/app ./app
+COPY src ./src
+COPY configs ./configs
 
-# Không chạy healthcheck bằng uvicorn --reload; entrypoint đơn giản.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8003}"]
+RUN mkdir -p /app/data/processing_files /root/.cache/huggingface
+
+EXPOSE 8002
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=5 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
+
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8002} --timeout-keep-alive 75 --workers 1"]
