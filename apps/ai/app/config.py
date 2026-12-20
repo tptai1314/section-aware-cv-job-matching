@@ -22,7 +22,6 @@ class Settings:
     embed_dim: int = 1024
     database_url: str | None = None
     feature_flag_cache_ttl_s: float = 5.0
-    chroma_path: str | None = None
     recommend_pool_size: int = 100
     recommend_top_k: int = 10
     recommend_min_score: float = 0.25
@@ -172,7 +171,6 @@ def load_settings(env: dict | None = None) -> Settings:
         feature_flag_cache_ttl_s=max(
             0.0, _env_float(env, "FEATURE_FLAG_CACHE_TTL_S", 5.0)
         ),
-        chroma_path=env.get("CHROMA_PATH", "").strip() or None,
         recommend_pool_size=_env_int(env, "RECOMMEND_POOL_SIZE", 100),
         recommend_top_k=_env_int(env, "RECOMMEND_TOP_K", 10),
         recommend_min_score=max(

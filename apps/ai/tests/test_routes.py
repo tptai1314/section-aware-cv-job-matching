@@ -6,7 +6,6 @@ from starlette.testclient import TestClient
 from app import errors as errors_mod
 from app import llm as llm_mod
 from app.config import Settings
-from app.index_store import DocumentStore
 from app.main import create_app
 from app import routes as routes_mod
 
@@ -285,26 +284,16 @@ def test_prompts_mark_untrusted_documents():
     assert llm_mod.UNTRUSTED_NOTE in job_prompt
 
 
-def test_document_store_delete(tmp_path):
-    store = DocumentStore(tmp_path / "docs.jsonl")
-    store.upsert([{"id": "cv1", "type": "cv", "payload": {"skills": []}}])
-    assert store.delete(["cv1", "missing"]) == 1
-    assert store.get("cv1") is None
-    assert store.delete([]) == 0
-
-
 def test_delete_index_route(monkeypatch, client):
     calls = []
 
-    class FakeService:
-        def delete(self, doc_id, doc_type, version=None):
-            calls.append((doc_id, doc_type))
-            return 3
+    class FakePgStore:
+        def delete_documents(self, pairs):
+            items = list(pairs)
+            calls.extend(items)
+            return len(items)
 
-    store = DocumentStore(None)
-    store.upsert([{"id": "cv1", "type": "cv", "payload": {}}])
-    monkeypatch.setattr(routes_mod.recommend_mod, "get_service", lambda s: FakeService())
-    monkeypatch.setattr(routes_mod.recommend_mod, "get_store", lambda s: store)
+    monkeypatch.setattr(routes_mod.recommend_mod, "get_pg_store", lambda s: FakePgStore())
 
     r = client.post(
         "/internal/index/delete",
@@ -313,8 +302,8 @@ def test_delete_index_route(monkeypatch, client):
     assert r.status_code == 200
     body = r.json()
     assert body["deleted"] == 1
-    assert body["stats"]["vectors"] == 3
-    assert calls == [("cv1", "cv")]
+    assert body["stats"]["backend"] == "pgvector"
+    assert calls == [("cv", "cv1")]
 
 
 def test_delete_index_route_validates(client):

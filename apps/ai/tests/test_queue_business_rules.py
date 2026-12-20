@@ -25,7 +25,6 @@ def _settings(tmp_path) -> Settings:
         embed_device="cpu",
         log_level="WARNING",
         database_url=None,
-        chroma_path=None,
         processing_db_path=str(tmp_path / "queue_br.db"),
         processing_files_dir=str(tmp_path / "files"),
         processing_worker_enabled=False,

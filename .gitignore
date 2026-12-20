@@ -26,7 +26,7 @@ data/chroma/
 data/processing.db*
 data/processing_files/
 data/cache_embeddings/
-apps/ai/data/*.db*
+apps/ai/data/
 logs/
 
 # secrets / local config

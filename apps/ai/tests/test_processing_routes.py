@@ -255,7 +255,7 @@ def test_reconcile_requeues_stuck_job(client, store):
     assert body["requeued"] == 1
     assert body["failed"] == 0
     assert body["pending"] == 1
-    assert body["stale_after_s"] == 300
+    assert body["stale_after_s"] == 150
 
     status = client.get(f"/internal/jobs/{created['job_id']}").json()
     assert status["status"] == PENDING

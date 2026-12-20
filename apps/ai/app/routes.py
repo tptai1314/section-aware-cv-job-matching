@@ -639,7 +639,7 @@ async def rerank(body: schemas.RerankRequest, request: Request):
     include_in_schema=False,
 )
 async def index(body: schemas.IndexRequest, request: Request):
-    """Upsert tài liệu đã trích xuất vào Chroma + payload store (BGE-M3)."""
+    """Upsert tài liệu đã trích xuất vào PostgreSQL pgvector (`ai.document_embeddings`, BGE-M3)."""
     settings: Settings = request.app.state.settings
     result = await run_in_threadpool(
         recommend_mod.index,
@@ -655,7 +655,7 @@ async def index(body: schemas.IndexRequest, request: Request):
     include_in_schema=False,
 )
 async def delete_index(body: schemas.IndexDeleteRequest, request: Request):
-    """Xoá vector (Chroma) + payload của tài liệu (H26: đồng bộ xoá Postgres↔Chroma)."""
+    """Xoá vector của tài liệu trong PostgreSQL pgvector (`ai.document_embeddings`)."""
     settings: Settings = request.app.state.settings
     result = await run_in_threadpool(
         recommend_mod.delete,
