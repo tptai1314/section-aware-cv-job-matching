@@ -34,7 +34,7 @@ CV_SCHEMA_DOC = """{
   "skills": [{"name": "str", "proficiency_level": 1..10|null, "confidence": 0..1|null, "evidence": "đoạn text ngắn trong CV"}],
   "experience": [{"title", "company", "start_date": "YYYY-MM|YYYY|null", "end_date": "YYYY-MM|YYYY|null",
                   "is_current": bool, "description", "confidence"}],
-  "education": [{"degree", "school", "start_year": null|int, "end_year": null|int, "confidence"}],
+  "education": [{"degree", "school", "start_year": null|int, "end_year": null|int, "description", "confidence"}],
   "projects": [{"name", "technologies": ["str"], "description", "confidence"}],
   "summary": "str|null"
 }"""
@@ -336,7 +336,7 @@ async def analyze_cv(
         chars=chars,
         truncated="TRUNCATED" in warnings,
         ocr_used=ocr_used,
-        model=settings.ollama_model,
+        model=getattr(client, "last_model", None) or settings.ollama_model,
         duration_ms=elapsed_ms,
         warnings=list(dict.fromkeys(warnings))[:20],
     )

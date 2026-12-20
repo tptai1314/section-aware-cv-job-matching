@@ -196,8 +196,8 @@ class PostgresProcessingStore:
                         updated = cur.fetchone()
                         conn.commit()
                         return (_row_to_record(updated) if updated else existing), True
-                    if job_type in ("refresh_match", "bulk_reindex"):
-                        # Avoid silently skipping a refresh/reindex if a cyclic timestamp version collides with an old READY job
+                    if job_type in ("refresh_match", "bulk_reindex", "parse_cv"):
+                        # Avoid silently skipping a refresh/reindex/re-parse if a cyclic timestamp version collides with an old READY job
                         cur.execute(
                             "SELECT COALESCE(MAX(version), 0) AS max_ver "
                             "FROM ai.processing_jobs "

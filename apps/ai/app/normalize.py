@@ -16,7 +16,7 @@ _DATE_FULL = re.compile(r"(?P<y>(?:19|20)\d{2})\s*-\s*(?P<m>\d{1,2})\b")
 _DATE_IT = re.compile(r"\b(?P<y>(?:19|20)\d{2})\s*[/-]\s*(?P<m>\d{1,2})\b")
 _DATE_VI_T = re.compile(r"\bt(?P<m>\d{1,2})\s*[/-]\s*(?P<y>(?:19|20)\d{2})\b")
 _DATE_MONTH_YEAR = re.compile(r"\b(?P<m>\d{1,2})\s*[/-]\s*(?P<y>(?:19|20)\d{2})\b")
-_DATE_VI_MONTH_SPACE = re.compile(r"\bthang\s*(?P<m>\d{1,2})\s*(?:[,/\-]|\s+nam)?\s*(?P<y>(?:19|20)\d{4}|(?:19|20)\d{2})\b")
+_DATE_VI_MONTH_SPACE = re.compile(r"\bthang\s*(?P<m>\d{1,2})\s*(?:[,/\-]|\s+nam)?\s*(?P<y>(?:19|20)\d{2})\b")
 _DATE_EN_WORD = re.compile(r"\b(?P<m>[A-Za-z]{3,9})[\.,]?\s+(?P<y>(?:19|20)\d{2})\b")
 _DATE_YEAR = re.compile(r"(?<![0-9/-])(?:19|20)\d{2}\b")
 
