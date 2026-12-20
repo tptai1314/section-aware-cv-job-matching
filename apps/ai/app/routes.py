@@ -397,11 +397,13 @@ def _resolve_explain_cache_keys(body: schemas.ExplainRequest) -> tuple[str, str,
     s_id = str(body.source_id or body.job.get("id") or "job")
     t_id = str(body.target_id or body.cv.get("id") or "cv")
     role_tag = f":{body.viewer_role}" if body.viewer_role else ""
+    locale_tag = f":{explain_mod.normalize_locale(body.locale)}" if body.locale else ""
     s_ver = (
         explain_mod._resolve_version(
             body.source_version, body.job if body.source_type == "jd" else body.cv
         )
         + role_tag
+        + locale_tag
     )
     t_ver = explain_mod._resolve_version(
         body.target_version, body.cv if body.target_type == "cv" else body.job
@@ -467,6 +469,7 @@ async def explain(
         target_id=t_id,
         target_version=t_ver,
         viewer_role=body.viewer_role,
+        locale=body.locale,
     )
     result = await manager.await_job(inflight_job)
     result.pop("prompt_tokens", None)
@@ -570,6 +573,7 @@ async def explain_stream(
                     target_id=t_id,
                     target_version=t_ver,
                     viewer_role=body.viewer_role,
+                    locale=body.locale,
                 )
                 sub_queue = inflight_job.subscribe(resumed=reused)
                 try:

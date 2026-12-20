@@ -140,6 +140,7 @@ class ExplainRequest(BaseModel):
     target_version: str | None = None
     user_id: int | None = None
     viewer_role: Literal["freelancer", "client"] | None = None
+    locale: Literal["en", "vi"] | None = None
 
 
 class ExplainClaim(BaseModel):

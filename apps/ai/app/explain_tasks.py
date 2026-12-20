@@ -137,6 +137,7 @@ class ExplainTaskManager:
         target_id: str,
         target_version: str,
         viewer_role: str | None,
+        locale: str | None = None,
     ) -> tuple[ExplainInflightJob, bool]:
         existing = self._inflight.get(key)
         if existing is not None and not existing.done:
@@ -165,6 +166,7 @@ class ExplainTaskManager:
                 target_id=target_id,
                 target_version=target_version,
                 viewer_role=viewer_role,
+                locale=locale,
             ),
             name=f"explain:{key[:48]}",
         )
@@ -196,6 +198,7 @@ class ExplainTaskManager:
         target_id: str,
         target_version: str,
         viewer_role: str | None,
+        locale: str | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
         result: dict[str, Any] = {
@@ -222,11 +225,13 @@ class ExplainTaskManager:
                     viewer_role=viewer_role,
                     matched_skills=matched_skills,
                     missing_skills=missing_skills,
+                    locale=locale,
                 )
+                sys_prompt = explain_mod.explain_system_prompt(locale)
                 raw = None
                 try:
                     raw = await run_in_threadpool(
-                        client.chat, llm_mod.SYSTEM_PROMPT, prompt
+                        client.chat, sys_prompt, prompt
                     )
                 except errors.ApiError as exc:
                     result["fallback_reason"] = exc.detail

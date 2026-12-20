@@ -189,3 +189,41 @@ def test_prompts_mark_untrusted_documents():
     rp = rerank_candidate_prompt(s, {"title": "Dev"}, {"id": "c7"}, 0)
     assert llm_mod.UNTRUSTED_NOTE in up
     assert llm_mod.UNTRUSTED_NOTE in rp
+
+
+def test_explain_prompt_english_locale_and_cache_key_separation():
+    from app import routes as routes_mod
+    from app import schemas as schemas_mod
+    from app.explain import UNTRUSTED_NOTE_EN, explain_system_prompt
+
+    s = make_settings()
+    en_prompt = explain_prompt(
+        s,
+        {"title": "React Developer"},
+        {"summary": "Lập trình viên Frontend"},
+        None,
+        viewer_role="freelancer",
+        locale="en",
+    )
+    assert "natural English" in en_prompt
+    assert "never translate `evidence`" in en_prompt
+    assert UNTRUSTED_NOTE_EN in en_prompt
+    assert "English" in explain_system_prompt("en") or "evidence-grounded" in explain_system_prompt("en")
+
+    req_en = schemas_mod.ExplainRequest(
+        job={"id": "jd_1", "title": "React"},
+        cv={"id": "cv_1", "skills": ["React"]},
+        viewer_role="freelancer",
+        locale="en",
+    )
+    req_vi = schemas_mod.ExplainRequest(
+        job={"id": "jd_1", "title": "React"},
+        cv={"id": "cv_1", "skills": ["React"]},
+        viewer_role="freelancer",
+        locale="vi",
+    )
+    _, s_ver_en, _, _ = routes_mod._resolve_explain_cache_keys(req_en)
+    _, s_ver_vi, _, _ = routes_mod._resolve_explain_cache_keys(req_vi)
+    assert s_ver_en.endswith(":freelancer:en")
+    assert s_ver_vi.endswith(":freelancer:vi")
+    assert s_ver_en != s_ver_vi
